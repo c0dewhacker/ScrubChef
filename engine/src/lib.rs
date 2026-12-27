@@ -1,77 +1,25 @@
+mod detect;
+
+use detect::Span;
 use hmac::{Hmac, KeyInit, Mac};
-use regex::{Captures, Regex};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroize;
 
-// Static regex compilation — paid once, not on every pipeline run.
-static RE_EMAIL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").expect("RE_EMAIL")
-});
-static RE_IPV4: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b").expect("RE_IPV4")
-});
-static RE_IPV6: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b|\b(?:[0-9a-f]{1,4}:){1,7}:\b|\b(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}\b|\b(?:[0-9a-f]{1,4}:){1,5}(?::[0-9a-f]{1,4}){1,2}\b|\b(?:[0-9a-f]{1,4}:){1,4}(?::[0-9a-f]{1,4}){1,3}\b|\b(?:[0-9a-f]{1,4}:){1,3}(?::[0-9a-f]{1,4}){1,4}\b|\b(?:[0-9a-f]{1,4}:){1,2}(?::[0-9a-f]{1,4}){1,5}\b|\b[0-9a-f]{1,4}:(?::[0-9a-f]{1,4}){1,6}\b|\b::(?:[0-9a-f]{1,4}:){0,6}[0-9a-f]{1,4}\b|\b(?:[0-9a-f]{1,4}:){1,7}:\b").expect("RE_IPV6")
-});
-// Removed undelimited 12-char hex form which caused false positives on SHA fragments.
-static RE_MAC: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b").expect("RE_MAC"));
-static RE_HOSTNAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}\b")
-        .expect("RE_HOSTNAME")
-});
-static RE_JWT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").expect("RE_JWT")
-});
-static RE_UUID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
-        .expect("RE_UUID")
-});
-static RE_PHONE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:\+\d{1,3}\s?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}").expect("RE_PHONE")
-});
-// Captures area/group/serial so `is_valid_ssn` can reject reserved ranges. The previous
-// pattern used negative lookahead, which the `regex` crate does not support — it failed to
-// compile, so the SSN step panicked on first use.
-static RE_SSN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(\d{3})[-\s]?(\d{2})[-\s]?(\d{4})\b").expect("RE_SSN"));
-// Covers the 13-19 digit range that luhn_check accepts (Visa-13, Amex-15, Visa/MC-16,
-// Maestro-19), with optional space/dash grouping. Luhn post-filter does the real validation.
-static RE_CREDIT_CARD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b\d{4}(?:[\s-]?\d){9,15}\b").expect("RE_CREDIT_CARD"));
-/// Body of an API key: up to a few short labelled segments followed by a long alphanumeric
-/// blob, e.g. the `live_51Hxxxx…` of `sk_live_51Hxxxx…` or the `ant-api03-xxxx…` of
-/// `sk-ant-api03-xxxx…`.
-///
-/// The old body was a single `[a-zA-Z0-9]{20,}` run, which could not cross the second
-/// separator — so the most common real formats (`sk_live_`, `pk_test_`, `sk-proj-`) never
-/// matched, despite the step's own help text offering `sk_live_` as the example prefix.
-///
-/// Requiring the *final* segment to be 20+ characters is what keeps ordinary snake_case
-/// identifiers such as `secret_manager_configuration_value` from matching.
-const API_KEY_BODY: &str = r"(?:[a-zA-Z0-9]{1,12}[-_]){0,3}[a-zA-Z0-9]{20,}";
+// Characters of surrounding text kept with each canonical entry for the UI tooltip.
+const CONTEXT_WINDOW: usize = 20;
+// Distinct contexts stored per canonical value.
+const MAX_CONTEXTS: usize = 3;
+// Output line numbers stored per canonical value.
+const MAX_OUTPUT_LINES: usize = 20;
 
-static RE_API_KEY_GENERIC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r"\b(?:sk|pk|api|token|key|secret)[-_]{}\b",
-        API_KEY_BODY
-    ))
-    .expect("RE_API_KEY_GENERIC")
-});
-// Fixed: was r#"https?://[^\s<>"]+#"# which required a literal # at the end of every URL.
-static RE_URL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"https?://[^\s<>"']+"#).expect("RE_URL"));
-static RE_USERNAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:@|user=|username=|/home/|/users/)([a-zA-Z0-9_-]{3,32})\b").expect("RE_USERNAME")
-});
-static RE_BASE64: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b[A-Za-z0-9+/]{20,}={0,2}\b").expect("RE_BASE64"));
-static RE_OAUTH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bya29\.[a-zA-Z0-9_-]{50,}\b").expect("RE_OAUTH"));
+/// Text in the input that already has the shape of a placeholder.
+static RE_PLACEHOLDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<([\p{Alphabetic}\p{N}_]+)>").expect("RE_PLACEHOLDER"));
 
 // --- Helper functions ---
 
@@ -110,8 +58,9 @@ fn mask_all(original: &str, mask_char: &str, fixed_width: Option<usize>) -> Stri
 // Masks everything but the last `n` characters. Slicing by byte offset here would panic
 // whenever the cut landed inside a multi-byte character.
 //
-// With `fixed_width`, the masked portion is always that many characters wide, so the total
-// length no longer reveals the size of the original value.
+// A value of `n` characters or fewer is masked completely: keeping its last `n` characters
+// would show all of it. With `fixed_width`, the masked portion is always that many characters
+// wide, so the total length no longer reveals the size of the original value.
 fn mask_preserving_last_n(
     original: &str,
     n: usize,
@@ -120,11 +69,7 @@ fn mask_preserving_last_n(
 ) -> String {
     let char_count = original.chars().count();
     if char_count <= n {
-        // Nothing would be masked; emit a fixed-width mask rather than echoing the value back.
-        return match fixed_width {
-            Some(w) => mask_char.repeat(w),
-            None => original.to_string(),
-        };
+        return mask_all(original, mask_char, fixed_width);
     }
     let split = char_to_byte_idx(original, char_count - n);
     let mask_width = fixed_width.unwrap_or(char_count - n);
@@ -158,133 +103,9 @@ fn is_in_subnet(ip: &str, cidr: &str) -> bool {
     (ip_num & mask) == (net_num & mask)
 }
 
-fn luhn_check(s: &str) -> bool {
-    let digits: Vec<u32> = s
-        .chars()
-        .filter(|c| c.is_ascii_digit())
-        .filter_map(|c| c.to_digit(10))
-        .collect();
-    if digits.len() < 13 || digits.len() > 19 {
-        return false;
-    }
-    let sum: u32 = digits
-        .iter()
-        .rev()
-        .enumerate()
-        .map(|(i, &d)| {
-            if i % 2 == 1 {
-                let v = d * 2;
-                if v > 9 { v - 9 } else { v }
-            } else {
-                d
-            }
-        })
-        .sum();
-    sum.is_multiple_of(10)
-}
-
-// Characters of surrounding text kept with each canonical entry for the UI tooltip.
-const CONTEXT_WINDOW: usize = 20;
-// Distinct contexts stored per canonical value.
-const MAX_CONTEXTS: usize = 3;
-
-/// Byte span of a JSON value, and whether it was a quoted string.
-/// For a quoted string this is the span *inside* the quotes, so they survive redaction and
-/// the surrounding JSON stays parseable. For every other value it is the whole token.
-struct JsonValueSpan {
-    start: usize,
-    end: usize,
-}
-
-/// Finds the JSON value starting at or after `from`, tolerantly: the input is usually a log
-/// line that merely *contains* JSON, not a whole well-formed document.
-///
-/// Replaces a regex of the form `"key"\s*:\s*"([^"]+)"`, which only ever saw double-quoted
-/// strings and mis-terminated on an escaped quote.
-fn scan_json_value(text: &str, from: usize) -> Option<JsonValueSpan> {
-    let bytes = text.as_bytes();
-    let mut i = from;
-    while i < bytes.len() && (bytes[i] as char).is_whitespace() {
-        i += 1;
-    }
-    if i >= bytes.len() {
-        return None;
-    }
-
-    match bytes[i] {
-        b'"' => {
-            let inner_start = i + 1;
-            let mut j = inner_start;
-            while j < bytes.len() {
-                match bytes[j] {
-                    // Skip the escaped byte, so " does not end the string early.
-                    b'\\' => j += 2,
-                    b'"' => {
-                        return Some(JsonValueSpan {
-                            start: inner_start,
-                            end: j,
-                        });
-                    }
-                    _ => j += 1,
-                }
-            }
-            None // unterminated string
-        }
-        open @ (b'{' | b'[') => {
-            let close = if open == b'{' { b'}' } else { b']' };
-            let mut depth = 0usize;
-            let mut j = i;
-            let mut in_string = false;
-            while j < bytes.len() {
-                let c = bytes[j];
-                if in_string {
-                    match c {
-                        b'\\' => j += 1,
-                        b'"' => in_string = false,
-                        _ => {}
-                    }
-                } else {
-                    match c {
-                        b'"' => in_string = true,
-                        _ if c == open => depth += 1,
-                        _ if c == close => {
-                            depth -= 1;
-                            if depth == 0 {
-                                return Some(JsonValueSpan {
-                                    start: i,
-                                    end: j + 1,
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                j += 1;
-            }
-            None // unbalanced
-        }
-        _ => {
-            // Number, true, false, null, or any bare token: run to the first delimiter.
-            let mut j = i;
-            while j < bytes.len() && !matches!(bytes[j], b',' | b'}' | b']' | b'\n' | b'\r') {
-                j += 1;
-            }
-            // Trailing whitespace is not part of the value.
-            while j > i && (bytes[j - 1] as char).is_whitespace() {
-                j -= 1;
-            }
-            if j > i {
-                Some(JsonValueSpan { start: i, end: j })
-            } else {
-                None
-            }
-        }
-    }
-}
-
 /// Byte span covering characters `start_char..end_char` of `slice`, clamped to its length.
 /// Returns None when the range falls entirely outside the slice or is empty.
-fn span_in(slice: &str, start_char: usize, end_char: usize) -> Option<(usize, usize)> {
+fn span_in(slice: &str, start_char: usize, end_char: usize) -> Option<Span> {
     let char_count = slice.chars().count();
     if start_char >= char_count {
         return None;
@@ -299,71 +120,103 @@ fn span_in(slice: &str, start_char: usize, end_char: usize) -> Option<(usize, us
     ))
 }
 
-// Rejects the SSN ranges the SSA never issues: area 000, 666 or 900-999, group 00,
-// serial 0000. Mirrors what the old lookahead pattern was trying to express.
-fn is_valid_ssn(captures: &regex::Captures) -> bool {
-    let group_of = |i: usize| captures.get(i).map(|m| m.as_str()).unwrap_or("");
-    let (area, group, serial) = (group_of(1), group_of(2), group_of(3));
-    if area.is_empty() || group.is_empty() || serial.is_empty() {
-        return false;
+/// Reads a list setting. The UI sends arrays, but a hand-written recipe may hold the
+/// comma-separated string that the form shows.
+fn string_list(config: &serde_json::Value, field: &str) -> Vec<String> {
+    let clean = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    match config.get(field) {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter_map(clean)
+            .collect(),
+        Some(serde_json::Value::String(csv)) => csv.split(',').filter_map(clean).collect(),
+        _ => Vec::new(),
     }
-    !matches!(area, "000" | "666") && !area.starts_with('9') && group != "00" && serial != "0000"
+}
+
+/// Reads a text setting, treating an empty string as absent.
+fn text_setting<'a>(config: &'a serde_json::Value, field: &str) -> Option<&'a str> {
+    config
+        .get(field)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
 }
 
 // --- Data structures ---
 
-/// Why a span of the current text is off-limits to the remaining steps.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ProtectionKind {
-    /// Text a step already replaced. Re-matching it only corrupts the placeholder.
-    Redacted,
-    /// A value the user configured to keep, via an allowlist or a subnet exclusion.
-    /// Honouring that across the whole pipeline is the point of the option.
+/// What happens to a claimed range of the input.
+#[derive(Clone, Debug)]
+enum Outcome {
+    /// Replaced in the output. `fingerprint` is the key of its canonical entry.
+    Redacted {
+        replacement: String,
+        fingerprint: String,
+    },
+    /// Kept because of an allowlist or a subnet exclusion. Honouring that across the whole
+    /// pipeline is the point of the option.
     Exempt,
 }
 
-/// A byte range of the *current* text that later steps must leave alone.
-///
-/// Spans are translated forward through every rewrite, so by the end of the run they address
-/// the final output. The list is kept sorted by `start` and non-overlapping.
-#[derive(Serialize, Clone, Debug)]
-pub struct ProtectedSpan {
-    pub start: usize,
-    pub end: usize,
-    pub kind: ProtectionKind,
+/// A byte range of the input that a step has decided about, so later steps leave it alone.
+#[derive(Clone, Debug)]
+struct Claim {
+    start: usize,
+    end: usize,
+    outcome: Outcome,
     /// Token prefix of the step that claimed it, so the UI can say which rule applied.
-    pub rule: String,
+    rule: String,
 }
 
-/// What a detector's filter decided about a candidate match.
-///
-/// Replaces a plain `bool`, which conflated two very different rejections: "this is not
-/// really an instance of this type" (a later step should still be free to match it) and
-/// "the user asked to keep this" (nothing may touch it again).
-enum MatchVerdict {
-    Redact,
-    /// Failed a validity check, e.g. Luhn or an SSN reserved range.
-    NotAMatch,
-    /// Excluded by user configuration.
-    Exempt,
+/// A range of the *output* that was deliberately kept.
+#[derive(Serialize, Clone, Debug)]
+struct ExemptSpan {
+    start: usize,
+    end: usize,
+    kind: &'static str,
+    rule: String,
 }
 
-/// Candidate matches from one detector pass.
-struct Candidates {
-    /// Ranges to replace, ascending and non-overlapping, with the matched text.
-    hits: Vec<(usize, usize, String)>,
+/// What one step found in the input.
+#[derive(Default)]
+struct Findings {
+    /// Ranges to replace.
+    hits: Vec<Span>,
     /// Ranges the user configured to keep.
-    exempt: Vec<(usize, usize)>,
+    exempt: Vec<Span>,
 }
 
-impl Candidates {
-    fn from_hits(hits: Vec<(usize, usize, String)>) -> Self {
+impl From<Vec<Span>> for Findings {
+    fn from(hits: Vec<Span>) -> Self {
         Self {
             hits,
             exempt: Vec::new(),
         }
     }
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Severity {
+    /// The step cannot run, so data the user meant to redact is still in the output.
+    Error,
+    /// The step has no settings yet and does nothing.
+    Warning,
+}
+
+/// Why an enabled step did not run. Reported instead of passing silently, because an enabled
+/// step otherwise suggests that its data is covered.
+#[derive(Serialize, Clone, Debug)]
+struct StepIssue {
+    step_id: String,
+    severity: Severity,
+    message: String,
+}
+
+type Problem = (Severity, String);
+
+fn not_configured(message: &str) -> Problem {
+    (Severity::Warning, message.to_string())
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -377,6 +230,11 @@ pub struct CanonicalEntry {
     pub context_before: String,
     pub context_after: String,
     pub method: String,
+    /// The distinct texts that stand for this value in the output. Only placeholder mode writes
+    /// the id itself, so without this a masked value could not be traced back.
+    pub replacements: Vec<String>,
+    /// Lines of the output it appears on, from 1, up to `MAX_OUTPUT_LINES`.
+    pub output_lines: Vec<usize>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -403,15 +261,231 @@ struct PassSpec<'a> {
     config: &'a serde_json::Value,
 }
 
+/// Canonical type and default token prefix for a step type. None when the type is unknown.
+fn step_names(step_type: &str) -> Option<(&'static str, &'static str)> {
+    Some(match step_type {
+        "email" => ("email", "EMAIL"),
+        "regex" => ("regex", "REGEX"),
+        "ipv4" => ("ipv4", "IPV4"),
+        "ipv6" => ("ipv6", "IPV6"),
+        "mac" => ("mac", "MAC"),
+        "hostname" => ("hostname", "HOSTNAME"),
+        "jwt" => ("jwt", "JWT"),
+        "uuid" => ("uuid", "UUID"),
+        "phone" => ("phone", "PHONE"),
+        "ssn" => ("ssn", "SSN"),
+        "credit_card" => ("credit_card", "CC"),
+        "api_key" | "apikey" => ("api_key", "APIKEY"),
+        "url" => ("url", "URL"),
+        "username" => ("username", "USERNAME"),
+        "base64" => ("base64", "BASE64"),
+        "json_key" | "jsonKey" => ("json_key", "JSON"),
+        "query_param" | "queryParam" => ("query_param", "PARAM"),
+        "http_header" | "header" => ("http_header", "HEADER"),
+        "replace" => ("replace", "REPLACE"),
+        "partial_mask" | "partialMask" => ("partial_mask", "MASK"),
+        "oauth" => ("oauth", "OAUTH"),
+        _ => return None,
+    })
+}
+
+/// Token prefix for a step: its label if it has one, otherwise the type's default.
+fn token_prefix(label: Option<&str>, default: &str) -> String {
+    match label.filter(|l| !l.is_empty()) {
+        // Cap label length to 64 chars to prevent oversized tokens.
+        Some(label) => label
+            .chars()
+            .take(64)
+            .collect::<String>()
+            .to_uppercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '_' })
+            .collect(),
+        None => default.to_string(),
+    }
+}
+
+// --- Step detection ---
+
+/// Runs one step's detector. `canonical_type` comes from `step_names`.
+fn find(canonical_type: &str, text: &str, config: &serde_json::Value) -> Result<Findings, Problem> {
+    let hits = match canonical_type {
+        "email" => return Ok(find_emails(text, config)),
+        "ipv4" => return Ok(find_ipv4(text, config)),
+        "ipv6" => detect::find_ipv6(text),
+        "mac" => detect::whole_matches(text, &detect::RE_MAC),
+        "hostname" => detect::find_hostnames(text),
+        "jwt" => detect::whole_matches(text, &detect::RE_JWT),
+        "uuid" => detect::whole_matches(text, &detect::RE_UUID),
+        "phone" => detect::find_phones(text),
+        "ssn" => detect::find_ssns(text),
+        "credit_card" => detect::find_cards(text),
+        "api_key" => detect::find_api_keys(text, text_setting(config, "prefix")),
+        "url" => detect::whole_matches(text, &detect::RE_URL),
+        // Only the name is replaced; the leading @ / user= / /home/ marker is left in place.
+        "username" => detect::captured_matches(text, &detect::RE_USERNAME),
+        "base64" => detect::whole_matches(text, &detect::RE_BASE64),
+        "oauth" => detect::whole_matches(text, &detect::RE_OAUTH),
+        "regex" => {
+            let pattern = text_setting(config, "pattern").ok_or_else(|| {
+                not_configured("Enter a pattern. Until then this step does nothing.")
+            })?;
+            detect::whole_matches(text, &Regex::new(pattern).map_err(invalid_pattern)?)
+        }
+        "replace" => {
+            let search = text_setting(config, "search").ok_or_else(|| {
+                not_configured("Enter the text to find. Until then this step does nothing.")
+            })?;
+            text.match_indices(search)
+                .map(|(start, found)| (start, start + found.len()))
+                .collect()
+        }
+        "json_key" => {
+            let names = names_alternation(config, "keys", "JSON key")?;
+            detect::find_json_values(text, &names).map_err(invalid_pattern)?
+        }
+        "query_param" => {
+            let names = names_alternation(config, "names", "URL parameter")?;
+            detect::find_named(text, &format!(r"(?i)[?&](?:{names})=([^&\s#]+)"))
+                .map_err(invalid_pattern)?
+        }
+        "http_header" => {
+            let names = names_alternation(config, "names", "header")?;
+            // Only spaces and tabs may precede the value: `\s*` also crossed the line break
+            // after an empty header and redacted the next one.
+            detect::find_named(text, &format!(r"(?i)\b(?:{names}):[ \t]*([^\s][^\r\n]*)"))
+                .map_err(invalid_pattern)?
+        }
+        "partial_mask" => find_positions(text, config)?,
+        _ => Vec::new(),
+    };
+    Ok(hits.into())
+}
+
+fn invalid_pattern(error: regex::Error) -> Problem {
+    let detail = match &error {
+        regex::Error::Syntax(report) if report.contains("look-around") => {
+            "look-ahead and look-behind are not supported".to_string()
+        }
+        // The report repeats the pattern with a pointer to the fault; its last line says why.
+        regex::Error::Syntax(report) => report
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .trim_start_matches("error: ")
+            .to_string(),
+        _ => "it is too large".to_string(),
+    };
+    (
+        Severity::Error,
+        format!("This pattern cannot be used: {detail}. Nothing is redacted by this step."),
+    )
+}
+
+/// Turns a list of names from config into an escaped regex alternation.
+fn names_alternation(
+    config: &serde_json::Value,
+    field: &str,
+    noun: &str,
+) -> Result<String, Problem> {
+    let names = string_list(config, field);
+    if names.is_empty() {
+        return Err(not_configured(&format!(
+            "Enter at least one {noun}. Until then this step does nothing."
+        )));
+    }
+    Ok(names
+        .iter()
+        .map(|name| regex::escape(name))
+        .collect::<Vec<_>>()
+        .join("|"))
+}
+
+fn find_emails(text: &str, config: &serde_json::Value) -> Findings {
+    let allowed: Vec<String> = string_list(config, "allowedDomains")
+        .iter()
+        .map(|domain| domain.to_lowercase())
+        .collect();
+    partition(detect::whole_matches(text, &detect::RE_EMAIL), |(s, e)| {
+        let domain = text[s..e]
+            .split_once('@')
+            .map(|(_, domain)| domain.to_lowercase())
+            .unwrap_or_default();
+        allowed
+            .iter()
+            .any(|ad| domain == *ad || domain.ends_with(&format!(".{ad}")))
+    })
+}
+
+fn find_ipv4(text: &str, config: &serde_json::Value) -> Findings {
+    let excluded = string_list(config, "excludeSubnets");
+    partition(detect::whole_matches(text, &detect::RE_IPV4), |(s, e)| {
+        excluded.iter().any(|cidr| is_in_subnet(&text[s..e], cidr))
+    })
+}
+
+/// Splits matches into those to redact and those the user asked to keep.
+fn partition(matches: Vec<Span>, is_exempt: impl Fn(Span) -> bool) -> Findings {
+    let (exempt, hits) = matches.into_iter().partition(|span| is_exempt(*span));
+    Findings { hits, exempt }
+}
+
+/// Finds a character range by position rather than by pattern.
+///
+/// `scope` selects what the offsets are relative to:
+/// - `"line"` — the range is applied to **every** line, which is what you want for
+///   fixed-width columns such as leading timestamps.
+/// - `"document"` (default, kept for existing recipes) — one range, counted from the
+///   start of the whole input. Only ever masks a single span.
+fn find_positions(text: &str, config: &serde_json::Value) -> Result<Vec<Span>, Problem> {
+    // Offsets are Unicode character indices, not bytes, to avoid UTF-8 boundary panics.
+    let offset = |field: &str| config.get(field).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let (start_char, end_char) = (offset("start"), offset("end"));
+    if start_char >= end_char {
+        return Err(not_configured(
+            "Set an end offset greater than the start. Until then this step does nothing.",
+        ));
+    }
+
+    if !matches!(
+        text_setting(config, "scope"),
+        Some("line" | "per_line" | "perLine")
+    ) {
+        return Ok(span_in(text, start_char, end_char).into_iter().collect());
+    }
+
+    let mut hits = Vec::new();
+    let mut line_start = 0usize;
+    // split_inclusive keeps the newline, so byte offsets stay aligned with `text`.
+    for line in text.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        if let Some((s, e)) = span_in(content, start_char, end_char) {
+            hits.push((line_start + s, line_start + e));
+        }
+        line_start += line.len();
+    }
+    Ok(hits)
+}
+
 // --- Engine ---
 
+/// Every step searches the original input, and claims the ranges it wants to replace or keep.
+/// The output is written once, after the last step.
+///
+/// Rewriting the text between steps made the result depend on step order in unsafe ways: a
+/// placeholder left by one step split the values that a later step was looking for.
 #[wasm_bindgen]
 pub struct Engine {
     session_secret: [u8; 32],
     canonical_map: HashMap<String, CanonicalEntry>,
     next_ids: HashMap<String, usize>,
-    /// Spans protected for the remainder of the current pipeline run.
-    protected_spans: Vec<ProtectedSpan>,
+    /// Ids that the input already contains as text, so they cannot be handed out.
+    reserved_ids: HashSet<String>,
+    /// Sorted by start, and never overlapping.
+    claims: Vec<Claim>,
+    exempt_spans: Vec<ExemptSpan>,
+    issues: Vec<StepIssue>,
 }
 
 impl Drop for Engine {
@@ -436,7 +510,10 @@ impl Engine {
             session_secret: secret,
             canonical_map: HashMap::new(),
             next_ids: HashMap::new(),
-            protected_spans: Vec::new(),
+            reserved_ids: HashSet::new(),
+            claims: Vec::new(),
+            exempt_spans: Vec::new(),
+            issues: Vec::new(),
         }
     }
 
@@ -444,142 +521,151 @@ impl Engine {
         let config: PipelineConfig = serde_json::from_str(config_json)
             .map_err(|e| JsValue::from_str(&format!("Invalid pipeline config: {}", e)))?;
 
-        self.protected_spans.clear();
         self.canonical_map.clear();
         self.next_ids.clear();
+        self.claims.clear();
+        self.exempt_spans.clear();
+        self.issues.clear();
+        self.reserved_ids = RE_PLACEHOLDER
+            .captures_iter(input)
+            .map(|caps| caps[1].to_string())
+            .collect();
 
-        let mut current_text = input.to_string();
         for step in config.steps.iter().filter(|s| s.enabled) {
-            current_text = self.execute_step(step, &current_text)?;
+            if let Err((severity, message)) = self.execute_step(step, input) {
+                self.issues.push(StepIssue {
+                    step_id: step.id.clone(),
+                    severity,
+                    message,
+                });
+            }
         }
-        Ok(current_text)
+        Ok(self.render(input))
     }
 
-    fn execute_step(&mut self, step: &StepConfig, text: &str) -> Result<String, JsValue> {
-        let type_prefix = if let Some(label) = &step.label {
-            if !label.is_empty() {
-                // Cap label length to 64 chars to prevent oversized tokens.
-                let capped: String = label.chars().take(64).collect();
-                capped
-                    .to_uppercase()
-                    .chars()
-                    .map(|c| if c.is_alphanumeric() { c } else { '_' })
-                    .collect()
-            } else {
-                self.get_default_type_prefix(&step.r#type)
+    fn execute_step(&mut self, step: &StepConfig, text: &str) -> Result<(), Problem> {
+        let (type_lower, default_prefix) = step_names(&step.r#type).ok_or_else(|| {
+            (
+                Severity::Error,
+                format!(
+                    "\"{}\" is not a known step type. Nothing is redacted by this step.",
+                    step.r#type
+                ),
+            )
+        })?;
+        let findings = find(type_lower, text, &step.config)?;
+
+        let mut config = step.config.clone();
+        // This step masks by definition, so pin the mode rather than inheriting the
+        // placeholder default from apply_redaction_mode. maskChar and maskLength still apply.
+        if type_lower == "partial_mask" {
+            if let Some(settings) = config.as_object_mut() {
+                settings.insert("mode".to_string(), "mask".into());
+                settings.remove("replacement");
             }
-        } else {
-            self.get_default_type_prefix(&step.r#type)
+        }
+        let spec = PassSpec {
+            type_upper: &token_prefix(step.label.as_deref(), default_prefix),
+            type_lower,
+            config: &config,
         };
-
-        match step.r#type.as_str() {
-            "email" => self.redact_email(text, &step.config, &type_prefix),
-            "regex" => self.redact_regex(text, &step.config, &type_prefix),
-            "ipv4" => self.redact_ipv4(text, &step.config, &type_prefix),
-            "ipv6" => self.redact_with_regex(text, &RE_IPV6, &type_prefix, "ipv6", &step.config),
-            "mac" => self.redact_with_regex(text, &RE_MAC, &type_prefix, "mac", &step.config),
-            "hostname" => {
-                self.redact_with_regex(text, &RE_HOSTNAME, &type_prefix, "hostname", &step.config)
-            }
-            "jwt" => self.redact_with_regex(text, &RE_JWT, &type_prefix, "jwt", &step.config),
-            "uuid" => self.redact_with_regex(text, &RE_UUID, &type_prefix, "uuid", &step.config),
-            "phone" => self.redact_with_regex(text, &RE_PHONE, &type_prefix, "phone", &step.config),
-            "ssn" => self.redact_ssn(text, &step.config, &type_prefix),
-            "credit_card" => self.redact_credit_card(text, &step.config, &type_prefix),
-            "api_key" | "apikey" => self.redact_api_key(text, &step.config, &type_prefix),
-            "url" => self.redact_with_regex(text, &RE_URL, &type_prefix, "url", &step.config),
-            "username" => self.redact_username(text, &step.config, &type_prefix),
-            "base64" => {
-                self.redact_with_regex(text, &RE_BASE64, &type_prefix, "base64", &step.config)
-            }
-            "json_key" | "jsonKey" => self.redact_json_key(text, &step.config, &type_prefix),
-            "query_param" | "queryParam" => {
-                self.redact_query_param(text, &step.config, &type_prefix)
-            }
-            "http_header" | "header" => self.redact_http_header(text, &step.config, &type_prefix),
-            "replace" => self.redact_replace(text, &step.config, &type_prefix),
-            "partial_mask" | "partialMask" => {
-                self.redact_partial_mask(text, &step.config, &type_prefix)
-            }
-            "oauth" => self.redact_with_regex(text, &RE_OAUTH, &type_prefix, "oauth", &step.config),
-            _ => Ok(text.to_string()),
-        }
+        self.claim(text, findings, &spec);
+        Ok(())
     }
 
-    fn get_default_type_prefix(&self, step_type: &str) -> String {
-        match step_type {
-            "email" => "EMAIL",
-            "regex" => "REGEX",
-            "ipv4" => "IPV4",
-            "ipv6" => "IPV6",
-            "mac" => "MAC",
-            "hostname" => "HOSTNAME",
-            "jwt" => "JWT",
-            "uuid" => "UUID",
-            "phone" => "PHONE",
-            "ssn" => "SSN",
-            "credit_card" => "CC",
-            "api_key" | "apikey" => "APIKEY",
-            "url" => "URL",
-            "username" => "USERNAME",
-            "base64" => "BASE64",
-            "json_key" | "jsonKey" => "JSON",
-            "query_param" | "queryParam" => "PARAM",
-            "http_header" | "header" => "HEADER",
-            "replace" => "REPLACE",
-            "partial_mask" | "partialMask" => "MASK",
-            "oauth" => "OAUTH",
-            _ => "REDACTED",
+    /// Records a step's findings, limited to text that no earlier step has claimed.
+    ///
+    /// A match that is partly claimed is not dropped: whatever is left of it is still part of a
+    /// value the user wants removed, so each remaining piece is redacted on its own.
+    fn claim(&mut self, text: &str, findings: Findings, spec: &PassSpec) {
+        let mut claims: Vec<Claim> = Vec::new();
+
+        for (start, end) in Self::disjoint(findings.exempt) {
+            claims.extend(
+                self.unclaimed(start, end)
+                    .into_iter()
+                    .map(|(start, end)| Claim {
+                        start,
+                        end,
+                        outcome: Outcome::Exempt,
+                        rule: spec.type_upper.to_string(),
+                    }),
+            );
         }
-        .to_string()
-    }
 
-    // Collects the byte ranges a pass will replace. `capture_group` selects which group of the
-    // match is redacted (0 = whole match). Matches already claimed by this pass are skipped.
-    fn collect_hits(
-        &self,
-        text: &str,
-        regex: &Regex,
-        capture_group: usize,
-        verdict_of: impl Fn(&Captures) -> MatchVerdict,
-    ) -> Candidates {
-        let mut hits = Vec::new();
-        let mut exempt = Vec::new();
-
-        for cap in regex.captures_iter(text) {
-            let Some(m) = cap.get(capture_group) else {
-                continue;
-            };
-            match verdict_of(&cap) {
-                MatchVerdict::NotAMatch => continue,
-                MatchVerdict::Exempt => {
-                    // Protect the whole match, not just the capture group: allowlisting
-                    // "corp.com" means keeping "ops@corp.com" intact, including the local
-                    // part a later username step would otherwise mask.
-                    let whole = cap.get(0).unwrap_or(m);
-                    exempt.push((whole.start(), whole.end()));
+        for (hit_start, hit_end) in Self::disjoint(findings.hits) {
+            for (start, end) in self.unclaimed(hit_start, hit_end) {
+                let original = &text[start..end];
+                let is_whole = (start, end) == (hit_start, hit_end);
+                if !is_whole && original.trim().is_empty() {
+                    continue; // only the gap between two redacted pieces
                 }
-                MatchVerdict::Redact => {
-                    if !self.is_protected(m.start(), m.end()) {
-                        hits.push((m.start(), m.end(), m.as_str().to_string()));
-                    }
-                }
+                let (fingerprint, id) = self.register_hit(text, start, end, spec);
+                let replacement =
+                    Self::apply_redaction_mode(original, &id, spec.config, end == hit_end);
+                claims.push(Claim {
+                    start,
+                    end,
+                    outcome: Outcome::Redacted {
+                        replacement,
+                        fingerprint,
+                    },
+                    rule: spec.type_upper.to_string(),
+                });
             }
         }
 
-        Candidates { hits, exempt }
+        self.claims.extend(claims);
+        self.claims.sort_by_key(|c| c.start);
+    }
+
+    /// Sorts ranges and trims overlaps, which arise when a detector combines several patterns or
+    /// one JSON value contains another. Empty ranges are dropped.
+    fn disjoint(mut spans: Vec<Span>) -> Vec<Span> {
+        spans.sort_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
+        let mut cursor = 0;
+        spans
+            .into_iter()
+            .filter_map(|(start, end)| {
+                let start = start.max(cursor);
+                if start >= end {
+                    return None;
+                }
+                cursor = end;
+                Some((start, end))
+            })
+            .collect()
+    }
+
+    /// The parts of `start..end` that no earlier step has claimed.
+    fn unclaimed(&self, start: usize, end: usize) -> Vec<Span> {
+        // The list is sorted and non-overlapping, so the first claim that could overlap is the
+        // first whose end is past `start`.
+        let from = self.claims.partition_point(|c| c.end <= start);
+        let mut free = Vec::new();
+        let mut cursor = start;
+        for claim in self.claims[from..].iter().take_while(|c| c.start < end) {
+            if claim.start > cursor {
+                free.push((cursor, claim.start));
+            }
+            cursor = claim.end;
+        }
+        if cursor < end {
+            free.push((cursor, end));
+        }
+        free
     }
 
     // Records a hit in the canonical map (collapsing repeat values onto one token) and returns
-    // the placeholder id to substitute.
+    // its key in the map and the placeholder id to substitute.
     fn register_hit(
         &mut self,
         text: &str,
         start: usize,
         end: usize,
-        original: &str,
         spec: &PassSpec,
-    ) -> String {
+    ) -> (String, String) {
+        let original = &text[start..end];
         let fingerprint = self.generate_fingerprint(original);
         // Clamp context to char boundaries to avoid UTF-8 panics.
         let ctx_start = floor_char_boundary(text, start.saturating_sub(CONTEXT_WINDOW));
@@ -589,23 +675,31 @@ impl Engine {
         let context = format!("{}{}", context_before, context_after);
 
         let next_ids = &mut self.next_ids;
+        let reserved_ids = &self.reserved_ids;
         let entry = self
             .canonical_map
             .entry(fingerprint.clone())
             .or_insert_with(|| {
                 let count = next_ids.entry(spec.type_upper.to_string()).or_insert(1);
-                let id = format!("{}_{}", spec.type_upper, count);
-                *count += 1;
+                let id = loop {
+                    let id = format!("{}_{}", spec.type_upper, count);
+                    *count += 1;
+                    if !reserved_ids.contains(&id) {
+                        break id;
+                    }
+                };
                 CanonicalEntry {
                     id,
                     r#type: spec.type_lower.to_string(),
                     original: original.to_string(),
-                    fingerprint,
+                    fingerprint: fingerprint.clone(),
                     occurrences: 0,
                     contexts: vec![],
                     context_before,
                     context_after,
                     method: spec.type_lower.to_string(),
+                    replacements: vec![],
+                    output_lines: vec![],
                 }
             });
 
@@ -613,542 +707,56 @@ impl Engine {
         if entry.contexts.len() < MAX_CONTEXTS && !entry.contexts.contains(&context) {
             entry.contexts.push(context);
         }
-        entry.id.clone()
+        (fingerprint, entry.id.clone())
     }
 
-    // Rebuilds the text in a single forward pass. The previous implementation called
-    // `replace_range` per hit and tracked a running offset, which was O(n) per replacement.
-    fn apply_hits(&mut self, text: &str, candidates: Candidates, spec: &PassSpec) -> String {
-        let Candidates { hits, exempt } = candidates;
-
-        if hits.is_empty() {
-            // Nothing moves, so the existing spans stay valid as they are.
-            self.record_spans(&exempt, ProtectionKind::Exempt, spec.type_upper);
-            return text.to_string();
-        }
-
-        let mut result = String::with_capacity(text.len());
+    /// Writes the output in a single forward pass, noting where each claim ends up.
+    fn render(&mut self, text: &str) -> String {
+        let mut output = String::with_capacity(text.len());
         let mut cursor = 0usize;
-        // (old offset, new offset) at the start of each copied run of untouched text, used to
-        // translate surviving spans into the rewritten string's coordinates.
-        let mut checkpoints: Vec<(usize, usize)> = Vec::with_capacity(hits.len() + 1);
-        // Replacement spans, already in new coordinates.
-        let mut written: Vec<(usize, usize)> = Vec::with_capacity(hits.len());
+        let mut line = 1usize;
+        let newlines = |s: &str| s.bytes().filter(|b| *b == b'\n').count();
 
-        for (start, end, original) in hits {
-            // captures_iter yields ascending, non-overlapping matches; guard anyway so a
-            // malformed hit list can never panic on a reversed slice.
-            if start < cursor {
-                continue;
-            }
-            checkpoints.push((cursor, result.len()));
-            result.push_str(&text[cursor..start]);
+        for claim in &self.claims {
+            let kept = &text[cursor..claim.start];
+            output.push_str(kept);
+            line += newlines(kept);
+            cursor = claim.end;
 
-            let canonical_id = self.register_hit(text, start, end, &original, spec);
-            let replacement = self.apply_redaction_mode(&original, &canonical_id, spec.config);
-            let written_start = result.len();
-            result.push_str(&replacement);
-            written.push((written_start, result.len()));
-            cursor = end;
-        }
-        checkpoints.push((cursor, result.len()));
-        result.push_str(&text[cursor..]);
-
-        // Every span that survives this pass sits in text that was copied verbatim, because
-        // hits overlapping a protected span were dropped at collection time and a pass cannot
-        // both redact and exempt the same range.
-        let translate = |offset: usize| -> usize {
-            let i = checkpoints.partition_point(|(old, _)| *old <= offset);
-            let (old, new) = checkpoints[i.saturating_sub(1)];
-            new + offset.saturating_sub(old)
-        };
-
-        let mut next: Vec<ProtectedSpan> = self
-            .protected_spans
-            .drain(..)
-            .map(|span| ProtectedSpan {
-                start: translate(span.start),
-                end: translate(span.end),
-                ..span
-            })
-            .collect();
-
-        next.extend(exempt.iter().map(|(start, end)| ProtectedSpan {
-            start: translate(*start),
-            end: translate(*end),
-            kind: ProtectionKind::Exempt,
-            rule: spec.type_upper.to_string(),
-        }));
-        next.extend(written.into_iter().map(|(start, end)| ProtectedSpan {
-            start,
-            end,
-            kind: ProtectionKind::Redacted,
-            rule: spec.type_upper.to_string(),
-        }));
-
-        self.protected_spans = Self::normalise_spans(next);
-        result
-    }
-
-    /// Adds spans that need no translation, because the text did not change.
-    fn record_spans(&mut self, spans: &[(usize, usize)], kind: ProtectionKind, rule: &str) {
-        if spans.is_empty() {
-            return;
-        }
-        let mut next = std::mem::take(&mut self.protected_spans);
-        next.extend(spans.iter().map(|(start, end)| ProtectedSpan {
-            start: *start,
-            end: *end,
-            kind,
-            rule: rule.to_string(),
-        }));
-        self.protected_spans = Self::normalise_spans(next);
-    }
-
-    /// Sorts by start and merges touching or overlapping spans, so the list stays sorted by
-    /// both ends and `is_protected` can binary-search it.
-    ///
-    /// Overlaps in practice only come from two steps exempting the same range, which carry the
-    /// same kind; a redacted span and an exempt span always occupy disjoint text.
-    fn normalise_spans(mut spans: Vec<ProtectedSpan>) -> Vec<ProtectedSpan> {
-        spans.retain(|s| s.end > s.start);
-        spans.sort_by_key(|s| (s.start, s.end));
-
-        let mut merged: Vec<ProtectedSpan> = Vec::with_capacity(spans.len());
-        for span in spans {
-            match merged.last_mut() {
-                Some(last) if span.start <= last.end => {
-                    last.end = last.end.max(span.end);
-                    // Prefer Exempt when reporting: it is the one the user asked for.
-                    if span.kind == ProtectionKind::Exempt {
-                        last.kind = ProtectionKind::Exempt;
-                        last.rule = span.rule;
+            match &claim.outcome {
+                Outcome::Redacted {
+                    replacement,
+                    fingerprint,
+                } => {
+                    if let Some(entry) = self.canonical_map.get_mut(fingerprint) {
+                        if !entry.replacements.contains(replacement) {
+                            entry.replacements.push(replacement.clone());
+                        }
+                        if entry.output_lines.len() < MAX_OUTPUT_LINES
+                            && entry.output_lines.last() != Some(&line)
+                        {
+                            entry.output_lines.push(line);
+                        }
                     }
+                    output.push_str(replacement);
+                    line += newlines(replacement);
                 }
-                _ => merged.push(span),
-            }
-        }
-        merged
-    }
-
-    // Single entry point for every regex-driven detector.
-    fn redact_matches(
-        &mut self,
-        text: &str,
-        regex: &Regex,
-        capture_group: usize,
-        spec: &PassSpec,
-        verdict_of: impl Fn(&Captures) -> MatchVerdict,
-    ) -> Result<String, JsValue> {
-        let candidates = self.collect_hits(text, regex, capture_group, verdict_of);
-        Ok(self.apply_hits(text, candidates, spec))
-    }
-
-    fn redact_with_regex_filtered(
-        &mut self,
-        text: &str,
-        regex: &Regex,
-        type_upper: &str,
-        type_lower: &str,
-        config: &serde_json::Value,
-        verdict_of: impl Fn(&Captures) -> MatchVerdict,
-    ) -> Result<String, JsValue> {
-        let spec = PassSpec {
-            type_upper,
-            type_lower,
-            config,
-        };
-        self.redact_matches(text, regex, 0, &spec, verdict_of)
-    }
-
-    fn redact_with_regex(
-        &mut self,
-        text: &str,
-        regex: &Regex,
-        type_upper: &str,
-        type_lower: &str,
-        config: &serde_json::Value,
-    ) -> Result<String, JsValue> {
-        let spec = PassSpec {
-            type_upper,
-            type_lower,
-            config,
-        };
-        self.redact_matches(text, regex, 0, &spec, |_| MatchVerdict::Redact)
-    }
-
-    fn redact_captures(
-        &mut self,
-        text: &str,
-        regex: &Regex,
-        capture_group: usize,
-        type_upper: &str,
-        type_lower: &str,
-        config: &serde_json::Value,
-    ) -> Result<String, JsValue> {
-        let spec = PassSpec {
-            type_upper,
-            type_lower,
-            config,
-        };
-        self.redact_matches(text, regex, capture_group, &spec, |_| MatchVerdict::Redact)
-    }
-
-    // --- Detectors with domain/subnet filtering ---
-
-    fn redact_email(
-        &mut self,
-        text: &str,
-        config: &serde_json::Value,
-        type_prefix: &str,
-    ) -> Result<String, JsValue> {
-        let allowed_domains: Vec<String> = config
-            .get("allowedDomains")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str())
-                    .map(|s| s.trim().to_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if allowed_domains.is_empty() {
-            return self.redact_with_regex(text, &RE_EMAIL, type_prefix, "email", config);
-        }
-
-        self.redact_with_regex_filtered(text, &RE_EMAIL, type_prefix, "email", config, |cap| {
-            let domain = cap[0]
-                .split_once('@')
-                .map(|(_, d)| d)
-                .unwrap_or("")
-                .to_lowercase();
-            let allowed = allowed_domains
-                .iter()
-                .any(|ad| domain == *ad || domain.ends_with(&format!(".{}", ad)));
-            // The user asked to keep these, so protect them from the rest of the pipeline.
-            if allowed {
-                MatchVerdict::Exempt
-            } else {
-                MatchVerdict::Redact
-            }
-        })
-    }
-
-    fn redact_ipv4(
-        &mut self,
-        text: &str,
-        config: &serde_json::Value,
-        type_prefix: &str,
-    ) -> Result<String, JsValue> {
-        let excluded_subnets: Vec<String> = config
-            .get("excludeSubnets")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if excluded_subnets.is_empty() {
-            return self.redact_with_regex(text, &RE_IPV4, type_prefix, "ipv4", config);
-        }
-
-        self.redact_with_regex_filtered(text, &RE_IPV4, type_prefix, "ipv4", config, |cap| {
-            let excluded = excluded_subnets
-                .iter()
-                .any(|cidr| is_in_subnet(&cap[0], cidr));
-            if excluded {
-                MatchVerdict::Exempt
-            } else {
-                MatchVerdict::Redact
-            }
-        })
-    }
-
-    fn redact_credit_card(
-        &mut self,
-        text: &str,
-        config: &serde_json::Value,
-        type_prefix: &str,
-    ) -> Result<String, JsValue> {
-        self.redact_with_regex_filtered(
-            text,
-            &RE_CREDIT_CARD,
-            type_prefix,
-            "credit_card",
-            config,
-            // A failed Luhn check means this was never a card number, so later steps stay
-            // free to match the same digits.
-            |cap| {
-                if luhn_check(&cap[0]) {
-                    MatchVerdict::Redact
-                } else {
-                    MatchVerdict::NotAMatch
+                Outcome::Exempt => {
+                    let start = output.len();
+                    let kept = &text[claim.start..claim.end];
+                    output.push_str(kept);
+                    line += newlines(kept);
+                    self.exempt_spans.push(ExemptSpan {
+                        start,
+                        end: output.len(),
+                        kind: "exempt",
+                        rule: claim.rule.clone(),
+                    });
                 }
-            },
-        )
-    }
-
-    fn redact_ssn(
-        &mut self,
-        text: &str,
-        config: &serde_json::Value,
-        type_prefix: &str,
-    ) -> Result<String, JsValue> {
-        self.redact_with_regex_filtered(text, &RE_SSN, type_prefix, "ssn", config, |cap| {
-            if is_valid_ssn(cap) {
-                MatchVerdict::Redact
-            } else {
-                MatchVerdict::NotAMatch
             }
-        })
-    }
-
-    fn redact_regex(
-        &mut self,
-        text: &str,
-        config: &serde_json::Value,
-        type_prefix: &str,
-    ) -> Result<String, JsValue> {
-        let pattern = config
-            .get("pattern")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsValue::from_str("Regex pattern not provided"))?;
-        if pattern.is_empty() {
-            return Ok(text.to_string());
         }
-        let regex = match Regex::new(pattern) {
-            Ok(r) => r,
-            Err(_) => return Ok(text.to_string()),
-        };
-        self.redact_with_regex(text, &regex, type_prefix, "regex", config)
-    }
-
-    fn redact_api_key(
-        &mut self,
-        text: &str,
-        config: &serde_json::Value,
-        type_prefix: &str,
-    ) -> Result<String, JsValue> {
-        let regex = if let Some(prefix) = config.get("prefix").and_then(|v| v.as_str()) {
-            if !prefix.is_empty() {
-                // Same segmented body as the generic pattern, so an explicit prefix such as
-                // "sk_live_" still matches keys that contain further separators.
-                let pattern = format!(r"\b{}[-_]?{}\b", regex::escape(prefix), API_KEY_BODY);
-                match Regex::new(&pattern) {
-                    Ok(r) => r,
-                    Err(_) => return Ok(text.to_string()),
-                }
-            } else {
-                RE_API_KEY_GENERIC.clone()
-            }
-        } else {
-            RE_API_KEY_GENERIC.clone()
-        };
-        self.redact_with_regex(text, &regex, type_prefix, "api_key", config)
-    }
-
-    fn redact_replace(
-        &mut self,
-        text: &str,
-        config: &serde_json::Value,
-        type_prefix: &str,
-    ) -> Result<String, JsValue> {
-        let search = config
-            .get("search")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsValue::from_str("Search string not provided"))?;
-        if search.is_empty() {
-            return Ok(text.to_string());
-        }
-        let regex = Regex::new(&regex::escape(search)).unwrap();
-        self.redact_with_regex(text, &regex, type_prefix, "replace", config)
-    }
-
-    /// Masks a character range by position rather than by pattern.
-    ///
-    /// `scope` selects what the offsets are relative to:
-    /// - `"line"` — the range is applied to **every** line, which is what you want for
-    ///   fixed-width columns such as leading timestamps.
-    /// - `"document"` (default, kept for existing recipes) — one range, counted from the
-    ///   start of the whole input. Only ever masks a single span.
-    fn redact_partial_mask(
-        &mut self,
-        text: &str,
-        config: &serde_json::Value,
-        type_prefix: &str,
-    ) -> Result<String, JsValue> {
-        // Offsets are Unicode character indices, not bytes, to avoid UTF-8 boundary panics.
-        let start_char = config.get("start").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let end_char = config.get("end").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        if start_char >= end_char {
-            return Ok(text.to_string());
-        }
-
-        let per_line = matches!(
-            config
-                .get("scope")
-                .and_then(|v| v.as_str())
-                .unwrap_or("document"),
-            "line" | "per_line" | "perLine"
-        );
-
-        // This step masks by definition, so pin the mode rather than inheriting the
-        // placeholder default from apply_redaction_mode. maskChar and maskLength still apply.
-        let mut mask_config = config.clone();
-        if let Some(obj) = mask_config.as_object_mut() {
-            obj.insert("mode".to_string(), serde_json::Value::from("mask"));
-            obj.remove("replacement");
-        }
-        let spec = PassSpec {
-            type_upper: type_prefix,
-            type_lower: "partial_mask",
-            config: &mask_config,
-        };
-
-        // Resolve the byte spans to mask, in ascending order, so apply_hits can do its
-        // single forward pass. In document scope that is at most one span.
-        let mut hits: Vec<(usize, usize, String)> = Vec::new();
-        if per_line {
-            let mut line_start = 0usize;
-            // split_inclusive keeps the newline, so byte offsets stay aligned with `text`.
-            for line in text.split_inclusive('\n') {
-                let content = line.strip_suffix('\n').unwrap_or(line);
-                let content = content.strip_suffix('\r').unwrap_or(content);
-                if let Some((s, e)) = span_in(content, start_char, end_char) {
-                    hits.push((line_start + s, line_start + e, content[s..e].to_string()));
-                }
-                line_start += line.len();
-            }
-        } else if let Some((s, e)) = span_in(text, start_char, end_char) {
-            hits.push((s, e, text[s..e].to_string()));
-        }
-
-        hits.retain(|(s, e, _)| !self.is_protected(*s, *e));
-        Ok(self.apply_hits(text, Candidates::from_hits(hits), &spec))
-    }
-
-    fn redact_username(
-        &mut self,
-        text: &str,
-        config: &serde_json::Value,
-        type_prefix: &str,
-    ) -> Result<String, JsValue> {
-        // Group 1 is the username itself; the leading @ / user= / /home/ marker is left in place.
-        self.redact_captures(text, &RE_USERNAME, 1, type_prefix, "username", config)
-    }
-
-    // Reads a list of names from config and returns them as an escaped regex alternation.
-    fn names_alternation(config: &serde_json::Value, field: &str) -> Option<String> {
-        let pattern = config
-            .get(field)?
-            .as_array()?
-            .iter()
-            .filter_map(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(regex::escape)
-            .collect::<Vec<_>>()
-            .join("|");
-        if pattern.is_empty() {
-            None
-        } else {
-            Some(pattern)
-        }
-    }
-
-    // Builds a detector from a name list, redacting capture group 1. Returns the text unchanged
-    // when no names are configured.
-    fn redact_named_targets(
-        &mut self,
-        text: &str,
-        config: &serde_json::Value,
-        type_prefix: &str,
-        type_lower: &str,
-        field: &str,
-        pattern_for: impl Fn(&str) -> String,
-    ) -> Result<String, JsValue> {
-        let Some(alternation) = Self::names_alternation(config, field) else {
-            return Ok(text.to_string());
-        };
-        let regex = match Regex::new(&pattern_for(&alternation)) {
-            Ok(r) => r,
-            Err(_) => return Ok(text.to_string()),
-        };
-        self.redact_captures(text, &regex, 1, type_prefix, type_lower, config)
-    }
-
-    fn redact_json_key(
-        &mut self,
-        text: &str,
-        config: &serde_json::Value,
-        type_prefix: &str,
-    ) -> Result<String, JsValue> {
-        let Some(alternation) = Self::names_alternation(config, "keys") else {
-            return Ok(text.to_string());
-        };
-        // Match only the key and its colon; the value's extent is then found by scanning, so
-        // numbers, booleans, null, nested objects/arrays and escaped quotes all work. The
-        // previous regex (`"key"\s*:\s*"([^"]+)"`) saw only plain strings and terminated
-        // early on the first escaped quote.
-        let key_regex = match Regex::new(&format!(r#"(?i)"(?:{})"\s*:"#, alternation)) {
-            Ok(r) => r,
-            Err(_) => return Ok(text.to_string()),
-        };
-
-        let hits: Vec<(usize, usize, String)> = key_regex
-            .find_iter(text)
-            .filter_map(|m| {
-                let span = scan_json_value(text, m.end())?;
-                if span.end <= span.start || self.is_protected(span.start, span.end) {
-                    return None;
-                }
-                Some((span.start, span.end, text[span.start..span.end].to_string()))
-            })
-            .collect();
-
-        let spec = PassSpec {
-            type_upper: type_prefix,
-            type_lower: "json_key",
-            config,
-        };
-        Ok(self.apply_hits(text, Candidates::from_hits(hits), &spec))
-    }
-
-    fn redact_query_param(
-        &mut self,
-        text: &str,
-        config: &serde_json::Value,
-        type_prefix: &str,
-    ) -> Result<String, JsValue> {
-        self.redact_named_targets(text, config, type_prefix, "query_param", "names", |names| {
-            format!(r#"(?i)[?&](?:{})=([^&\s#]+)"#, names)
-        })
-    }
-
-    fn redact_http_header(
-        &mut self,
-        text: &str,
-        config: &serde_json::Value,
-        type_prefix: &str,
-    ) -> Result<String, JsValue> {
-        self.redact_named_targets(text, config, type_prefix, "http_header", "names", |names| {
-            format!(r#"(?i)\b(?:{}):\s*([^\r\n]+)"#, names)
-        })
-    }
-
-    /// True when `start..end` overlaps anything an earlier step redacted or exempted.
-    fn is_protected(&self, start: usize, end: usize) -> bool {
-        // The list is sorted and non-overlapping, so the first span that could overlap is the
-        // first whose end is past `start`.
-        let from = self.protected_spans.partition_point(|s| s.end <= start);
-        self.protected_spans
-            .get(from)
-            .is_some_and(|s| s.start < end)
+        output.push_str(&text[cursor..]);
+        output
     }
 
     /// `maskLength` > 0 pins the mask to a fixed number of characters. Absent or 0 keeps the
@@ -1161,47 +769,28 @@ impl Engine {
             .map(|n| n as usize)
     }
 
-    fn mask_char(config: &serde_json::Value) -> &str {
-        config
-            .get("maskChar")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("*")
-    }
-
+    /// `is_tail` is false for a piece of a value whose end was claimed by another step. The last
+    /// characters of such a piece are from the middle of the value, so none are preserved.
     fn apply_redaction_mode(
-        &self,
         original: &str,
         canonical_id: &str,
         config: &serde_json::Value,
+        is_tail: bool,
     ) -> String {
-        if let Some(replacement) = config.get("replacement").and_then(|v| v.as_str()) {
-            if !replacement.is_empty() {
-                return replacement.to_string();
-            }
+        if let Some(replacement) = text_setting(config, "replacement") {
+            return replacement.to_string();
         }
-        match config
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("placeholder")
-        {
-            "mask" => mask_all(
-                original,
-                Self::mask_char(config),
-                Self::fixed_mask_width(config),
-            ),
-            "preserveLastN" => {
+        let mask_char = text_setting(config, "maskChar").unwrap_or("*");
+        let width = Self::fixed_mask_width(config);
+        match text_setting(config, "mode").unwrap_or("placeholder") {
+            "preserveLastN" if is_tail => {
                 let n = config
                     .get("preserveCount")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(4) as usize;
-                mask_preserving_last_n(
-                    original,
-                    n,
-                    Self::mask_char(config),
-                    Self::fixed_mask_width(config),
-                )
+                mask_preserving_last_n(original, n, mask_char, width)
             }
+            "mask" | "preserveLastN" => mask_all(original, mask_char, width),
             _ => format!("<{}>", canonical_id),
         }
     }
@@ -1214,17 +803,14 @@ impl Engine {
 
     /// Spans of the final output that were deliberately kept, as
     /// `[{ start, end, kind, rule }]` in byte offsets.
-    ///
-    /// Because every pass translates its spans forward, these already address the string
-    /// `run_pipeline` returned. Only exemptions are reported: redacted spans are visible as
-    /// placeholders already.
     pub fn get_exempt_spans_json(&self) -> String {
-        let exempt: Vec<&ProtectedSpan> = self
-            .protected_spans
-            .iter()
-            .filter(|s| s.kind == ProtectionKind::Exempt)
-            .collect();
-        serde_json::to_string(&exempt).unwrap_or_else(|_| "[]".to_string())
+        serde_json::to_string(&self.exempt_spans).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// Enabled steps that did not run in the last pipeline, as
+    /// `[{ step_id, severity, message }]`.
+    pub fn get_issues_json(&self) -> String {
+        serde_json::to_string(&self.issues).unwrap_or_else(|_| "[]".to_string())
     }
 
     pub fn get_canonical_map_json(&self) -> String {
@@ -1243,6 +829,7 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
+    use super::detect::luhn_check;
     use super::*;
 
     fn step(step_type: &str, config: serde_json::Value) -> serde_json::Value {
@@ -1296,9 +883,9 @@ mod tests {
     }
 
     #[test]
-    fn preserve_last_n_returns_original_when_shorter_than_n() {
-        assert_eq!(mask_preserving_last_n("ab", 4, "*", None), "ab");
-        assert_eq!(mask_preserving_last_n("abcd", 4, "*", None), "abcd");
+    fn preserve_last_n_masks_values_no_longer_than_n() {
+        assert_eq!(mask_preserving_last_n("ab", 4, "*", None), "**");
+        assert_eq!(mask_preserving_last_n("abcd", 4, "*", None), "****");
     }
 
     #[test]
@@ -1399,12 +986,6 @@ mod tests {
     // --- API keys ---
 
     #[test]
-    fn api_key_regex_compiles() {
-        // Built with format!, so clippy::invalid_regex cannot check it statically.
-        assert!(RE_API_KEY_GENERIC.is_match("sk_abcdefghij1234567890"));
-    }
-
-    #[test]
     fn api_key_matches_real_world_prefixed_formats() {
         // One per real-world shape: single segment, and one to three labelled segments
         // before the random blob.
@@ -1468,13 +1049,6 @@ mod tests {
     }
 
     // --- SSN (regression: the pattern used unsupported lookahead and panicked on first use) ---
-
-    #[test]
-    fn ssn_regex_compiles() {
-        // RE_SSN is a LazyLock, so a bad pattern only panics when first dereferenced —
-        // which is why this went unnoticed. Force it here.
-        assert!(RE_SSN.is_match("123-45-6789"));
-    }
 
     #[test]
     fn ssn_step_redacts_valid_numbers_in_each_separator_style() {
@@ -1686,18 +1260,6 @@ mod tests {
     // --- Config robustness ---
 
     #[test]
-    fn invalid_user_regex_is_ignored_rather_than_failing_the_run() {
-        let out = run(
-            "keep this",
-            vec![step(
-                "regex",
-                serde_json::json!({ "pattern": "([unclosed" }),
-            )],
-        );
-        assert_eq!(out, "keep this");
-    }
-
-    #[test]
     fn empty_and_unknown_steps_pass_text_through() {
         assert_eq!(
             run(
@@ -1893,11 +1455,8 @@ mod tests {
 
     #[test]
     fn mask_length_still_masks_values_shorter_than_preserve_count() {
-        // Without a fixed width the value is echoed back verbatim, which is the documented
-        // fallback; with one, it must not leak.
         let out = mask_preserving_last_n("ab", 4, "*", Some(6));
         assert_eq!(out, "******");
-        assert_eq!(mask_preserving_last_n("ab", 4, "*", None), "ab");
     }
 
     #[test]
@@ -1975,7 +1534,7 @@ mod tests {
         assert_eq!(out, "##### wörld\n##### anyone");
     }
 
-    // --- Cross-step interaction (documented current behaviour, not yet protected) ---
+    // --- Cross-step interaction ---
 
     #[test]
     fn allowlisted_email_survives_later_steps() {
@@ -2172,7 +1731,7 @@ mod tests {
 
     #[test]
     fn many_protected_spans_stay_fast_across_steps() {
-        // is_protected binary-searches the sorted span list; a linear scan here would make
+        // unclaimed() binary-searches the sorted claim list; a linear scan here would make
         // the second step quadratic in the number of redactions from the first.
         let input = (0..5_000)
             .map(|i| format!("user{}@example.com ", i))
@@ -2253,5 +1812,480 @@ mod tests {
         let out = run(&input, vec![step("email", serde_json::json!({}))]);
         assert!(!out.contains("@example.com"));
         assert!(out.contains("<EMAIL_5000>"));
+    }
+
+    // --- Overlapping steps ---
+
+    fn steps(list: &[(&str, serde_json::Value)]) -> Vec<serde_json::Value> {
+        list.iter()
+            .enumerate()
+            .map(|(i, (step_type, config))| {
+                serde_json::json!({
+                    "id": format!("s{i}"), "type": step_type, "enabled": true, "config": config
+                })
+            })
+            .collect()
+    }
+
+    fn run_one(step_type: &str, input: &str) -> String {
+        run(input, vec![step(step_type, serde_json::json!({}))])
+    }
+
+    #[test]
+    fn a_partly_redacted_value_still_has_its_remainder_redacted() {
+        let out = run(
+            "Cookie: sid=SECRETSESSION; tok=eyJhbGciOi.eyJzdWIi.abc123; last=TAIL",
+            steps(&[
+                ("jwt", serde_json::json!({})),
+                ("header", serde_json::json!({ "names": ["Cookie"] })),
+            ]),
+        );
+        assert_eq!(out, "Cookie: <HEADER_1><JWT_1><HEADER_2>");
+    }
+
+    #[test]
+    fn a_placeholder_does_not_hide_the_rest_of_a_match_from_later_steps() {
+        // The uuid sits in the middle of the URL, and `<` cannot appear in a URL, so searching
+        // rewritten text would stop at the placeholder and leave the query string.
+        let out = run(
+            "https://x.com/u/123e4567-e89b-12d3-a456-426614174000?token=SECRET end",
+            steps(&[
+                ("uuid", serde_json::json!({})),
+                ("url", serde_json::json!({})),
+            ]),
+        );
+        assert_eq!(out, "<URL_1><UUID_1><URL_2> end");
+    }
+
+    #[test]
+    fn an_exempt_value_survives_inside_a_redacted_one() {
+        let out = run(
+            "https://bob:pw@10.0.0.1/secret",
+            steps(&[
+                (
+                    "ipv4",
+                    serde_json::json!({ "excludeSubnets": ["10.0.0.0/8"] }),
+                ),
+                ("url", serde_json::json!({})),
+            ]),
+        );
+        assert_eq!(out, "<URL_1>10.0.0.1<URL_2>");
+    }
+
+    #[test]
+    fn preserve_last_n_shows_nothing_from_the_middle_of_a_split_value() {
+        let out = run(
+            r#"{"note":"hunter2 bob@x.com"}"#,
+            steps(&[
+                ("email", serde_json::json!({})),
+                (
+                    "jsonKey",
+                    serde_json::json!({ "keys": ["note"], "mode": "preserveLastN", "preserveCount": 3 }),
+                ),
+            ]),
+        );
+        assert_eq!(out, r#"{"note":"********<EMAIL_1>"}"#);
+    }
+
+    // --- IPv6 ---
+
+    #[test]
+    fn ipv6_redacts_every_notation_completely() {
+        for address in [
+            "2001:0db8:85a3:0000:0000:8a2e:0370:7334",
+            "fe80::1ff:fe23:4567:890a",
+            "2001:db8::8a2e:370:7334",
+            "2001:db8::",
+            "::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert_eq!(run_one("ipv6", address), "<IPV6_1>");
+            assert_eq!(
+                run_one("ipv6", &format!("from {address}, ok")),
+                "from <IPV6_1>, ok"
+            );
+            assert_eq!(
+                run_one("ipv6", &format!("host:{address}.")),
+                "host:<IPV6_1>."
+            );
+        }
+        assert_eq!(run_one("ipv6", "[::1]:8080"), "[<IPV6_1>]:8080");
+        assert_eq!(run_one("ipv6", "fe80::1%eth0"), "<IPV6_1>%eth0");
+        assert_eq!(run_one("ipv6", "1:2:3:4:5:6:7:8:443"), "<IPV6_1>:443");
+    }
+
+    #[test]
+    fn ipv6_ignores_other_colon_separated_text() {
+        for text in [
+            "at 12:30:45 today",
+            "00:11:22:33:44:55",
+            "std::vec::Vec foo::add() Abc::zoo",
+            "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD",
+        ] {
+            assert_eq!(run_one("ipv6", text), text);
+        }
+    }
+
+    // --- Card numbers next to other digits ---
+
+    #[test]
+    fn credit_card_is_found_next_to_other_numbers() {
+        for (input, expected) in [
+            ("4111 1111 1111 1111 12/27 cvv 123", "<CC_1> 12/27 cvv 123"),
+            ("4111111111111111 123", "<CC_1> 123"),
+            ("378282246310005 100.00", "<CC_1> 100.00"),
+            ("3782 822463 10005 12/27", "<CC_1> 12/27"),
+            ("order 77 4111-1111-1111-1111", "order 77 <CC_1>"),
+            ("41111111 11111111 12/27", "<CC_1> 12/27"),
+            ("card_4111111111111111", "card_<CC_1>"),
+        ] {
+            assert_eq!(run_one("credit_card", input), expected);
+        }
+    }
+
+    #[test]
+    fn credit_card_leaves_tables_of_numbers_alone() {
+        let row = "10 200 3000 45 678 9012 345 67 8901 23 456 7890";
+        assert_eq!(run_one("credit_card", row), row);
+    }
+
+    // --- API key coverage ---
+
+    #[test]
+    fn api_key_redacts_bodies_that_contain_separators() {
+        let blob = "AbCdEfGhIjKlMnOpQrStUvWx12";
+        for prefix in ["sk-proj-", "sk-ant-api03-", "sk_live_"] {
+            for key in [
+                format!("{prefix}{blob}_{blob}-{blob}"),
+                format!("{prefix}{blob}-{blob}_xyz-AA"),
+                format!("{prefix}a1B2c3D4-e5F6g7H8_i9J0k1L2-m3N4o5P6"),
+            ] {
+                assert_eq!(
+                    run_one("apikey", &format!("key {key} end")),
+                    "key <APIKEY_1> end"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn api_key_recognises_vendor_formats() {
+        let body = "0123456789abcdefghijABCDEFGHIJ012345";
+        // Joined at runtime for the same reason as `sample_key`.
+        for (prefix, body) in [
+            ("AKIA", "ABCDEFGH01234567"),
+            ("ghp_", body),
+            ("github_pat_", body),
+            ("glpat-", body),
+            ("AIza", body),
+            ("xoxb-", body),
+            ("npm_", body),
+        ] {
+            assert_eq!(run_one("apikey", &format!("{prefix}{body}")), "<APIKEY_1>");
+        }
+    }
+
+    #[test]
+    fn api_key_recognises_values_assigned_to_a_key_name() {
+        let value = "abcdefgh12345678";
+        for (before, after) in [
+            ("api_key=", ""),
+            ("X-Api-Key: ", ""),
+            (r#"{"clientSecret": ""#, r#""}"#),
+            (r#"{\"access_token\":\""#, r#"\"}"#),
+        ] {
+            assert_eq!(
+                run_one("apikey", &format!("{before}{value}{after}")),
+                format!("{before}<APIKEY_1>{after}")
+            );
+        }
+    }
+
+    // --- Usernames and phone numbers ---
+
+    #[test]
+    fn username_covers_common_paths_and_dotted_names() {
+        for (input, expected) in [
+            ("/Users/bob/x", "/Users/<USERNAME_1>/x"),
+            (r"C:\Users\bob\x", r"C:\Users\<USERNAME_1>\x"),
+            (r"C:\\Users\\bob\\x", r"C:\\Users\\<USERNAME_1>\\x"),
+            ("USER=bob", "USER=<USERNAME_1>"),
+            ("/home/john.smith/x", "/home/<USERNAME_1>/x"),
+            ("ask @alice.", "ask @<USERNAME_1>."),
+        ] {
+            assert_eq!(run_one("username", input), expected);
+        }
+        let long = "a".repeat(40);
+        assert_eq!(
+            run_one("username", &format!("/home/{long}/x")),
+            "/home/<USERNAME_1>/x"
+        );
+    }
+
+    #[test]
+    fn phone_covers_international_and_national_formats() {
+        for number in [
+            "+44 20 7946 0958",
+            "+44 (0)20 7946 0958",
+            "+447911123456",
+            "+1-555-123-4567",
+            "(555) 123-4567",
+            "555.123.4567",
+            "1-800-555-0199",
+            "020 7946 0958",
+            "07911 123456",
+        ] {
+            assert_eq!(
+                run_one("phone", &format!("call {number}, ok")),
+                "call <PHONE_1>, ok",
+                "{number}"
+            );
+        }
+        // Digits after the number must not make it too long to be recognised.
+        assert_eq!(
+            run_one("phone", "+44 7911 123456 2026 10"),
+            "<PHONE_1> 2026 10"
+        );
+    }
+
+    #[test]
+    fn phone_ignores_timestamps_and_long_identifiers() {
+        for text in [
+            "ts=1766829753123",
+            "ts=1766829753",
+            "id 12345678901234567890",
+            "2026-12-27T10:02:33 +0000 2026",
+        ] {
+            assert_eq!(run_one("phone", text), text);
+        }
+    }
+
+    // --- JSON in strings, and JSON that was cut off ---
+
+    fn run_json(input: &str) -> String {
+        run(
+            input,
+            vec![step(
+                "jsonKey",
+                serde_json::json!({ "keys": ["password", "data"] }),
+            )],
+        )
+    }
+
+    #[test]
+    fn json_key_reads_json_embedded_in_a_string() {
+        for (input, expected) in [
+            (
+                r#"{"msg":"{\"password\":\"hunter2\",\"a\":1}"}"#,
+                r#"{"msg":"{\"password\":\"<JSON_1>\",\"a\":1}"}"#,
+            ),
+            // An escaped quote inside the embedded string.
+            (
+                r#"{\"password\":\"hun\\\"ter2\",\"a\":1}"#,
+                r#"{\"password\":\"<JSON_1>\",\"a\":1}"#,
+            ),
+            (
+                r#"{\"data\":{\"x\":\"}\"},\"a\":1}"#,
+                r#"{\"data\":<JSON_1>,\"a\":1}"#,
+            ),
+            (r#"{\"password\":1234}"#, r#"{\"password\":<JSON_1>}"#),
+            (
+                r#"{\\\"password\\\":\\\"hunter2\\\"}"#,
+                r#"{\\\"password\\\":\\\"<JSON_1>\\\"}"#,
+            ),
+        ] {
+            assert_eq!(run_json(input), expected);
+        }
+    }
+
+    #[test]
+    fn json_key_redacts_values_that_are_cut_off() {
+        for (input, expected) in [
+            (r#"{"password":"hunter2 trunc"#, r#"{"password":"<JSON_1>"#),
+            (
+                "{\"password\":\"hunter2 trunc\n{\"user\":\"al\"}",
+                "{\"password\":\"<JSON_1>\n{\"user\":\"al\"}",
+            ),
+            (
+                r#"{"msg":"{\"password\":\"hunt","a":1}"#,
+                r#"{"msg":"{\"password\":\"<JSON_1>","a":1}"#,
+            ),
+            (
+                "{\"data\":{\"a\":\"SECRET\nnext line",
+                "{\"data\":<JSON_1>\nnext line",
+            ),
+            ("{\"data\":{\n  \"a\": \"SECRET\"\n", "{\"data\":<JSON_1>"),
+        ] {
+            assert_eq!(run_json(input), expected);
+        }
+    }
+
+    #[test]
+    fn many_cut_off_values_stay_fast() {
+        // Looking for the end of each one separately is quadratic in the number of lines.
+        let input = "{\"data\":{\"a\":\"SECRET\n".repeat(20_000);
+        let out = run_json(&input);
+        assert_eq!(out, "{\"data\":<JSON_1>\n".repeat(20_000));
+    }
+
+    #[test]
+    fn json_key_redacts_strings_with_raw_line_breaks() {
+        assert_eq!(
+            run_json("{\"password\":\"line1\nline2\",\"a\":1}"),
+            "{\"password\":\"<JSON_1>\",\"a\":1}"
+        );
+    }
+
+    #[test]
+    fn json_key_handles_bare_values_ending_in_any_letter() {
+        // `à` and `Å` end in the bytes 0xA0 and 0x85, which are whitespace as code points.
+        for value in ["voilà", "Å", "été"] {
+            assert_eq!(
+                run_json(&format!(r#"{{"password": {value} , "a":1}}"#)),
+                r#"{"password": <JSON_1> , "a":1}"#
+            );
+        }
+    }
+
+    // --- Smaller detector fixes ---
+
+    #[test]
+    fn http_header_does_not_run_on_to_the_next_line() {
+        let input = "Authorization:\r\nHost: internal\r\n";
+        let out = run(
+            input,
+            vec![step(
+                "header",
+                serde_json::json!({ "names": ["Authorization"] }),
+            )],
+        );
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn url_covers_any_scheme() {
+        for url in [
+            "postgres://u:p@h/db",
+            "ws://a/b",
+            "HTTPS://A.com/x",
+            "https://a.com",
+        ] {
+            assert_eq!(run_one("url", &format!("see {url} ok")), "see <URL_1> ok");
+        }
+    }
+
+    #[test]
+    fn hostname_leaves_file_names_but_not_hosts() {
+        let files = "main.rs app.log com.example.log config.json";
+        assert_eq!(run_one("hostname", files), files);
+        assert_eq!(
+            run_one("hostname", "b92.rs db.corp.internal https://main.rs"),
+            "<HOSTNAME_1> <HOSTNAME_2> https://<HOSTNAME_3>"
+        );
+    }
+
+    #[test]
+    fn base64_includes_the_padding() {
+        assert_eq!(
+            run_one("base64", "x SGVsbG8gd29ybGQgdGhpcyBpcw== y"),
+            "x <BASE64_1> y"
+        );
+    }
+
+    #[test]
+    fn tokens_never_repeat_text_from_the_input() {
+        assert_eq!(
+            run_one("email", "<EMAIL_1> bob@x.com"),
+            "<EMAIL_1> <EMAIL_2>"
+        );
+    }
+
+    // --- Reporting ---
+
+    fn issues_for(step_type: &str, config: serde_json::Value) -> serde_json::Value {
+        let mut engine = Engine::new();
+        let out = engine
+            .run_pipeline("text", &pipeline(vec![step(step_type, config)]))
+            .unwrap();
+        assert_eq!(out, "text");
+        serde_json::from_str(&engine.get_issues_json()).unwrap()
+    }
+
+    #[test]
+    fn steps_that_cannot_run_are_reported() {
+        for (step_type, config, severity, text) in [
+            (
+                "regex",
+                serde_json::json!({ "pattern": "([open" }),
+                "error",
+                "unclosed",
+            ),
+            (
+                "regex",
+                serde_json::json!({ "pattern": "(?<=a)b" }),
+                "error",
+                "look-behind",
+            ),
+            ("emial", serde_json::json!({}), "error", "emial"),
+            ("regex", serde_json::json!({}), "warning", "pattern"),
+            ("replace", serde_json::json!({}), "warning", "text to find"),
+            (
+                "jsonKey",
+                serde_json::json!({ "keys": [] }),
+                "warning",
+                "JSON key",
+            ),
+            ("header", serde_json::json!({}), "warning", "header"),
+            (
+                "queryParam",
+                serde_json::json!({}),
+                "warning",
+                "URL parameter",
+            ),
+            (
+                "partialMask",
+                serde_json::json!({}),
+                "warning",
+                "end offset",
+            ),
+        ] {
+            let issues = issues_for(step_type, config);
+            assert_eq!(issues[0]["step_id"], "s1");
+            assert_eq!(issues[0]["severity"], severity, "{issues}");
+            let message = issues[0]["message"].as_str().unwrap();
+            assert!(message.contains(text), "{message}");
+        }
+        assert_eq!(
+            issues_for("email", serde_json::json!({})),
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn list_settings_accept_a_comma_separated_string() {
+        let out = run(
+            r#"{"password":"a","pin":1}"#,
+            vec![step(
+                "json_key",
+                serde_json::json!({ "keys": "password, pin" }),
+            )],
+        );
+        assert_eq!(out, r#"{"password":"<JSON_1>","pin":<JSON_2>}"#);
+    }
+
+    #[test]
+    fn the_map_says_how_and_where_a_masked_value_appears() {
+        let (_, map) = run_with_map(
+            "first\nbob@x.com\nx\nbob@x.com",
+            vec![step("email", serde_json::json!({ "mode": "mask" }))],
+        );
+        let entry = map["canonical"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(entry["replacements"], serde_json::json!(["*********"]));
+        assert_eq!(entry["output_lines"], serde_json::json!([2, 4]));
     }
 }
