@@ -9,8 +9,10 @@
   <meta name="description" content="Local-first log and document redaction. Runs entirely in your browser — no data leaves your machine." />
   <!-- 'unsafe-inline' script and 'wasm-unsafe-eval' are required by the single-file build:
        all JS is inlined and the redaction engine is WASM. Everything else is locked down,
-       and there is no connect-src host, so the page cannot phone home. -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' data: blob:; img-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';">
+       and there is no connect-src host, so the page cannot phone home.
+       frame-ancestors is absent because browsers ignore it here; main.tsx refuses to run in a
+       frame instead. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' data: blob:; img-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none';">
   <title>ScrubChef - Local-First Redaction</title>
 </head>
 

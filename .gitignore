@@ -23,3 +23,5 @@ ui/dist/
 engine/target/
 CLAUDE.md
 .serena/
+# wasm-pack output, copied in by the build
+ui/src/engine/

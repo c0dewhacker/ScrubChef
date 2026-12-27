@@ -67,6 +67,10 @@ export interface CanonicalEntry {
     context_before: string;
     context_after: string;
     method: string;
+    /** The distinct texts that stand for this value in the output. */
+    replacements: string[];
+    /** Lines of the output it appears on, from 1. Capped by the engine. */
+    output_lines: number[];
 }
 
 export interface CanonicalMap {
@@ -89,6 +93,14 @@ export interface ExemptSpan {
     rule: string;
 }
 
+/** Why an enabled step did not run, as returned by `Engine.get_issues_json`. */
+export interface StepIssue {
+    step_id: string;
+    /** `error`: the step cannot run. `warning`: it has no settings yet and does nothing. */
+    severity: 'error' | 'warning';
+    message: string;
+}
+
 /** Messages posted into the engine worker. */
 export type WorkerRequest =
     | { type: 'init' }
@@ -102,6 +114,7 @@ export type WorkerResponse =
         output: string;
         map: CanonicalMap;
         exemptSpans: ExemptSpan[];
+        issues: StepIssue[];
         diffOriginal: string;
         diffModified: string;
     }

@@ -6,8 +6,9 @@ export type TextSegment =
     | { kind: 'exempt'; value: string; rule: string }
     | { kind: 'text'; value: string };
 
-// Matches the shape the engine emits: <TYPE_N>, where TYPE comes from the step label.
-const TOKEN_PATTERN = /(<[A-Z0-9_]+>)/g;
+// Matches the shape the engine emits: <TYPE_N>, where TYPE comes from the step label and can
+// hold letters of any script.
+const TOKEN_PATTERN = /(<[\p{L}\p{N}_]+>)/gu;
 
 /** Byte offsets from the engine; the browser needs character offsets into the JS string. */
 const byteToCharOffsets = (text: string, spans: readonly ExemptSpan[]): Map<number, number> => {
@@ -38,7 +39,7 @@ const splitPlainText = (text: string, isKnownToken: (tokenId: string) => boolean
     const segments: TextSegment[] = [];
     for (const part of text.split(TOKEN_PATTERN)) {
         if (part === '') continue;
-        const tokenId = /^<[A-Z0-9_]+>$/.test(part) ? part.slice(1, -1) : null;
+        const tokenId = /^<[\p{L}\p{N}_]+>$/u.test(part) ? part.slice(1, -1) : null;
         if (tokenId !== null && isKnownToken(tokenId)) {
             segments.push({ kind: 'token', id: part, tokenId });
         } else if (segments.at(-1)?.kind === 'text') {
