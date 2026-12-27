@@ -13,8 +13,9 @@ updates:
     open-pull-requests-limit: 5
     labels: [dependencies, javascript]
     commit-message:
-      prefix: "chore(deps)"
-      prefix-development: "chore(deps-dev)"
+      # `include: scope` appends (deps) or (deps-dev). Repeating it here produced
+      # "chore(deps)(deps): ...", which release-please cannot parse.
+      prefix: "chore"
       include: scope
     groups:
       # One PR for the React runtime, which must move together.
@@ -44,7 +45,7 @@ updates:
     open-pull-requests-limit: 5
     labels: [dependencies, rust]
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "chore"
       include: scope
     groups:
       rustcrypto:
@@ -59,5 +60,5 @@ updates:
       time: "06:00"
     labels: [dependencies, ci]
     commit-message:
-      prefix: "ci(deps)"
+      prefix: "ci"
       include: scope
