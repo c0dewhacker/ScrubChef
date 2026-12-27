@@ -23,7 +23,7 @@ Redaction is a high-stakes task. ScrubChef is built on three core pillars:
 ## 🛠️ Development & Building
 
 ### Prerequisites
-- [Rust](https://rustup.rs/) 1.85+ (with `wasm-pack`)
+- [Rust](https://rustup.rs/) 1.87+ (with `wasm-pack`)
 - [Node.js](https://nodejs.org/) (current LTS)
 
 ### Full Build (Single HTML File)
@@ -31,11 +31,16 @@ Redaction is a high-stakes task. ScrubChef is built on three core pillars:
    ```bash
    cd engine && wasm-pack build --target web
    ```
-2. **Setup the UI**:
+2. **Copy the engine into the UI**:
+   ```bash
+   mkdir -p ui/src/engine
+   cp engine/pkg/engine.js engine/pkg/engine_bg.wasm engine/pkg/engine.d.ts engine/pkg/engine_bg.wasm.d.ts ui/src/engine/
+   ```
+3. **Setup the UI**:
    ```bash
    cd ui && npm install
    ```
-3. **Generate standalone site**:
+4. **Generate standalone site**:
    ```bash
    cd ui && npm run build
    ```
@@ -47,6 +52,8 @@ cd engine && cargo test                                   # engine unit tests
 cd engine && cargo clippy --all-targets -- -D warnings     # catches non-compiling detectors
 cd ui && npm run lint
 cd ui && npm run build                                    # also typechecks
+cd ui && npx playwright install chromium                  # once, for the browser tests
+cd ui && npm test                                         # drives the built app; build first
 ```
 
 ## ⚖️ Disclaimer
