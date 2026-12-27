@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.0.11](https://github.com/c0dewhacker/ScrubChef/compare/v1.0.10...v1.0.11) (2026-12-27)
+
+
+### Bug Fixes
+
+* **deps:** bump ctutils to 0.4.4 for RUSTSEC-2026-0385 ([6e231b7](https://github.com/c0dewhacker/ScrubChef/commit/6e231b76db186a04c31c9e64c2369041dc22520e))
+* **deps:** bump ctutils to 0.4.4 for RUSTSEC-2026-0385 ([b1ddd5b](https://github.com/c0dewhacker/ScrubChef/commit/b1ddd5b5b14b8e42d2ab501f5176151197731080))
+* **engine:** redact values that detectors missed or only partly covered ([bd99bde](https://github.com/c0dewhacker/ScrubChef/commit/bd99bdeed86bc0114b9a1c3265d8d9ee77c6d5f2))
+* stop sensitive data getting through redaction and export ([a1d6065](https://github.com/c0dewhacker/ScrubChef/commit/a1d60650ee0913b27865f90f6fce9b59171d68dd))
+* **ui:** block unsafe exports and show steps that did not run ([2a7da2b](https://github.com/c0dewhacker/ScrubChef/commit/2a7da2b8a85b1902255099b586cee2411e4a4874))
+
 ## [1.0.10](https://github.com/c0dewhacker/ScrubChef/compare/v1.0.9...v1.0.10) (2026-10-03)
 
 
