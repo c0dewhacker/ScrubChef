@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { GripVertical, X, Eye } from 'lucide-react';
+import { GripVertical, X, Eye, TriangleAlert } from 'lucide-react';
 import { StepConfig } from './StepConfig';
-import type { Step, StepSettings } from '../types/pipeline';
+import type { Step, StepIssue, StepSettings } from '../types/pipeline';
 
 interface Props {
     step: Step;
@@ -12,11 +12,13 @@ interface Props {
     isSelected: boolean;
     onSelect: (id: string) => void;
     matchCount?: number;
+    /** Why this step did not run, if it did not. */
+    issue?: StepIssue;
     onConfigChange?: (id: string, config: StepSettings) => void;
     onLabelChange?: (id: string, label: string) => void;
 }
 
-export const PipelineStep: React.FC<Props> = ({ step, onToggle, onRemove, matchCount = 0, onConfigChange, isSelected, onSelect, onLabelChange }) => {
+export const PipelineStep: React.FC<Props> = ({ step, onToggle, onRemove, matchCount = 0, issue, onConfigChange, isSelected, onSelect, onLabelChange }) => {
     const [isConfigOpen, setIsConfigOpen] = useState(true); // Changed from false to true
     const {
         attributes,
@@ -59,6 +61,15 @@ export const PipelineStep: React.FC<Props> = ({ step, onToggle, onRemove, matchC
                         )}
                     </div>
                     <div className="text-xs text-[#9ca3af] mt-0.5">Redaction filter</div>
+                    {issue && (
+                        <div
+                            role="alert"
+                            className={`flex items-start gap-1.5 mt-2 text-xs ${issue.severity === 'error' ? 'text-red-400' : 'text-amber-400'}`}
+                        >
+                            <TriangleAlert size={12} className="shrink-0 mt-0.5" />
+                            <span>{issue.message}</span>
+                        </div>
+                    )}
 
                     <StepConfig
                         type={step.type}

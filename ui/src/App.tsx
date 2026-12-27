@@ -27,24 +27,34 @@ import { AVAILABLE_OPERATIONS, defaultConfigFor, engineTypeFor } from './data/op
 import EngineWorker from './utils/engineWorker?worker&inline';
 import { EMPTY_CANONICAL_MAP } from './types/pipeline';
 import type {
-  CanonicalEntry, CanonicalMap, ExemptSpan, PipelineConfig, Step, StepSettings, WorkerResponse,
+  CanonicalEntry, CanonicalMap, ExemptSpan, PipelineConfig, Step, StepIssue, StepSettings, WorkerResponse,
 } from './types/pipeline';
 import { newStepId } from './utils/stepId';
 import { normaliseCsvFields } from './utils/normaliseConfig';
 import { splitTokens } from './utils/tokenText';
+import { exportBlocker } from './utils/exportGuard';
 
 export type { Step } from './types/pipeline';
 
+/** What a pipeline run was started with. */
+interface Run {
+  input: string;
+  steps: Step[];
+}
 
 function App() {
   const [input, setInput] = useState('')
   const [fileName, setFileName] = useState<string | null>(null)
   const [output, setOutput] = useState('')
   const [highlightedToken, setHighlightedToken] = useState<string | null>(null)
-  const [engineLoaded, setEngineLoaded] = useState(false)
   const [steps, setSteps] = useState<Step[]>([])
   const [canonicalMap, setCanonicalMap] = useState<CanonicalMap>(EMPTY_CANONICAL_MAP)
   const [exemptSpans, setExemptSpans] = useState<ExemptSpan[]>([])
+  const [issues, setIssues] = useState<StepIssue[]>([])
+  const [engineError, setEngineError] = useState<string | null>(null)
+  // The run that `output` came from. Compared with the current input and steps to tell whether
+  // the output on screen is up to date.
+  const [finishedRun, setFinishedRun] = useState<Run | null>(null)
 
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const selectedStepIdRef = useRef<string | null>(null);
@@ -65,8 +75,14 @@ function App() {
   const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
   const [startDims, setStartDims] = useState({ left: 0, right: 0, input: 0 });
 
+  // Steps can disappear while one is being inspected, by clearing or replacing the pipeline.
+  const inspectedStep = steps.find(s => s.id === selectedStepId);
+
   // Keep a ref in sync so the worker's stale closure always reads the current value.
   useEffect(() => { selectedStepIdRef.current = selectedStepId; }, [selectedStepId]);
+
+  const isCurrent = finishedRun?.input === input && finishedRun.steps === steps;
+  const exportBlockedBy = exportBlocker({ input, steps, issues, engineError, isCurrent });
 
   // O(1) lookup by token id — avoids O(n) Object.values().find() per token render.
   const canonicalMapById = useMemo(() => {
@@ -85,6 +101,8 @@ function App() {
     return counts;
   }, [canonicalMap]);
 
+  const issueByStep = useMemo(() => new Map(issues.map((issue) => [issue.step_id, issue])), [issues]);
+
   const totalRedactions = useMemo(
     () => Object.values(canonicalMap.canonical ?? {}).reduce((acc, e) => acc + e.occurrences, 0),
     [canonicalMap]);
@@ -97,8 +115,10 @@ function App() {
       : AVAILABLE_OPERATIONS,
     [operationSearch]);
 
-  const isEngineBusy = useRef(false);
-  const nextUpdate = useRef<{ input: string, steps: Step[] } | null>(null);
+  // The run the worker is on, and the newest one waiting for it.
+  const activeRun = useRef<Run | null>(null);
+  const nextRun = useRef<Run | null>(null);
+  const isEngineReady = useRef(false);
 
   const sensors = useSensors(
     useSensor(PointerSensor),
@@ -116,83 +136,103 @@ function App() {
     })),
   });
 
+  const startRun = useCallback((run: Run) => {
+    activeRun.current = run;
+    workerRef.current?.postMessage({
+      type: 'run',
+      input: run.input,
+      config: prepareConfig(run.steps),
+      inspectStepId: selectedStepIdRef.current, // ref, so this callback is never stale
+    });
+  }, []);
+
   useEffect(() => {
-    // 2. Instantiate it directly
-    const worker = new EngineWorker();
-    workerRef.current = worker;
+    let worker: Worker;
+
+    const clearResults = () => {
+      setOutput('');
+      setCanonicalMap(EMPTY_CANONICAL_MAP);
+      setExemptSpans([]);
+      setIssues([]);
+      setDiffOriginal('');
+      setDiffModified('');
+    };
 
     // Sends whatever update was coalesced while the engine was busy. Runs after both
     // success and failure: skipping it on error used to strand the queued edit, leaving the
     // output permanently stale until the next keystroke.
-    const drainQueue = () => {
-      isEngineBusy.current = false;
-      const queued = nextUpdate.current;
-      if (!queued) return;
-      nextUpdate.current = null;
-      isEngineBusy.current = true;
-      worker.postMessage({
-        type: 'run',
-        input: queued.input,
-        config: prepareConfig(queued.steps),
-        inspectStepId: selectedStepIdRef.current, // ref, so this closure is never stale
-      });
+    const finishRun = () => {
+      setFinishedRun(activeRun.current);
+      activeRun.current = null;
+      const queued = nextRun.current;
+      nextRun.current = null;
+      if (queued) startRun(queued);
     };
 
-    worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
-      const msg = e.data;
-
-      if (msg.type === 'ready') {
-        setEngineLoaded(true);
-      } else if (msg.type === 'result') {
-        setOutput(msg.output);
-        setCanonicalMap(msg.map);
-        setExemptSpans(msg.exemptSpans ?? []);
-        setDiffOriginal(msg.diffOriginal || '');
-        setDiffModified(msg.diffModified || '');
-        drainQueue();
-      } else if (msg.type === 'error') {
-        console.error('Engine error:', msg.error);
-        setOutput(`❌ Error: ${msg.error || 'Unknown error occurred'}`);
-        drainQueue();
-      }
+    // A crash inside the engine leaves its memory locked, and every later run would fail with
+    // it, so the worker is replaced. A queued edit is sent once the new one is ready.
+    const recover = (error: string) => {
+      console.error('Engine error:', error);
+      worker.terminate();
+      clearResults();
+      setEngineError(error);
+      setFinishedRun(activeRun.current);
+      startWorker();
     };
 
-    worker.onerror = (errorEvent) => {
-      console.error('Worker error event:', errorEvent);
-      isEngineBusy.current = false;
-      nextUpdate.current = null;
-      setOutput(`❌ Worker Error: ${errorEvent.message || 'Unknown worker error'}`);
+    const startWorker = () => {
+      worker = new EngineWorker();
+      workerRef.current = worker;
+      isEngineReady.current = false;
+      activeRun.current = null;
+
+      worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
+        const msg = e.data;
+
+        if (msg.type === 'ready') {
+          isEngineReady.current = true;
+          const queued = nextRun.current;
+          nextRun.current = null;
+          if (queued) startRun(queued);
+        } else if (msg.type === 'result') {
+          setEngineError(null);
+          setOutput(msg.output);
+          setCanonicalMap(msg.map);
+          setExemptSpans(msg.exemptSpans);
+          setIssues(msg.issues);
+          setDiffOriginal(msg.diffOriginal);
+          setDiffModified(msg.diffModified);
+          finishRun();
+        } else if (isEngineReady.current) {
+          recover(msg.error);
+        } else {
+          setEngineError(msg.error); // it could not start, so starting it again will not help
+        }
+      };
+
+      worker.onerror = (event) => {
+        const error = event.message || 'Unknown worker error';
+        if (isEngineReady.current) recover(error);
+        else setEngineError(error);
+      };
+
+      worker.postMessage({ type: 'init' });
     };
 
-    worker.postMessage({ type: 'init' });
-
+    startWorker();
     return () => worker.terminate();
-  }, []);
+  }, [startRun]);
 
-  const executePipeline = useCallback(() => {
-    if (!engineLoaded || !workerRef.current || isEngineBusy.current) return;
-
-    isEngineBusy.current = true;
-
-    const config = prepareConfig(steps);
-
-    workerRef.current.postMessage({
-      type: 'run',
-      input,
-      config,
-      inspectStepId: selectedStepId
-    });
-  }, [input, steps, engineLoaded, selectedStepId]);
-
+  // `finishedRun` is deliberately not read here: a run that crashed the engine must not be
+  // repeated until the input or the steps change.
+  const requestedRun = useMemo<Run>(() => ({ input, steps }), [input, steps]);
   useEffect(() => {
-    if (engineLoaded) {
-      if (isEngineBusy.current) {
-        nextUpdate.current = { input, steps };
-      } else {
-        executePipeline();
-      }
+    if (activeRun.current || !isEngineReady.current) {
+      nextRun.current = requestedRun;
+    } else {
+      startRun(requestedRun);
     }
-  }, [input, steps, engineLoaded, executePipeline, selectedStepId]);
+  }, [requestedRun, selectedStepId, startRun]);
 
   useEffect(() => {
     const handleMouseMove = (e: MouseEvent) => {
@@ -276,7 +316,7 @@ function App() {
   }, []);
 
   const handleExport = () => {
-    if (!output) return;
+    if (exportBlockedBy) return;
 
     let baseName = 'scrubchef_output';
     if (fileName) {
@@ -379,9 +419,6 @@ function App() {
   const handleClear = () => {
     setInput('');
     setFileName(null);
-    setOutput('');
-    setCanonicalMap(EMPTY_CANONICAL_MAP);
-    setExemptSpans([]);
   };
 
   const handleLoadExample = (recipeSteps: Step[]) => {
@@ -452,7 +489,9 @@ function App() {
         </div>
         <button
           onClick={handleExport}
-          className="px-6 py-2.5 bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-500 hover:to-purple-500 rounded-xl text-sm font-semibold transition-all shadow-lg shadow-blue-500/25 hover:shadow-xl hover:shadow-blue-500/40 transform hover:scale-105"
+          disabled={exportBlockedBy !== null}
+          title={exportBlockedBy ?? 'Download the redacted output and its mapping file'}
+          className="px-6 py-2.5 bg-gradient-to-r from-blue-600 to-purple-600 enabled:hover:from-blue-500 enabled:hover:to-purple-500 rounded-xl text-sm font-semibold transition-all shadow-lg shadow-blue-500/25 enabled:hover:shadow-xl enabled:hover:shadow-blue-500/40 transform enabled:hover:scale-105 disabled:opacity-40 disabled:cursor-not-allowed"
         >
           Export
         </button>
@@ -598,9 +637,14 @@ function App() {
               <div className="h-16 bg-gray-900/50 border-b border-gray-700/50 flex items-center px-10 text-[11px] font-black text-gray-300 uppercase tracking-[0.2em] justify-between">
                 <div className="flex items-center gap-2">
                   <span className="w-2 h-2 bg-blue-500 rounded-full mr-3 animate-pulse"></span>
-                  {selectedStepId ? 'Step Inspection' : 'Redacted Output'}
+                  {inspectedStep ? 'Step Inspection' : 'Redacted Output'}
+                  {input && exportBlockedBy && (
+                    <span role="status" className="ml-2 normal-case tracking-normal font-semibold text-amber-400">
+                      Not ready to export: {exportBlockedBy.charAt(0).toLowerCase() + exportBlockedBy.slice(1)}
+                    </span>
+                  )}
                 </div>
-                {selectedStepId && (
+                {inspectedStep && (
                   <button
                     onClick={() => setSelectedStepId(null)}
                     className="text-[10px] bg-[#1f2937] hover:bg-[#374151] px-2 py-1 rounded text-[#9ca3af] transition-colors"
@@ -610,10 +654,19 @@ function App() {
                 )}
               </div>
               <div className="flex-1 bg-transparent p-0 overflow-hidden flex flex-col">
-                {selectedStepId ? (
+                {engineError && (
+                  <div role="alert" className="mx-6 mt-4 px-4 py-3 bg-red-500/10 border border-red-500/30 rounded-xl text-red-400 text-sm">
+                    The redaction engine failed on this input, so there is no output. Change the input or a step to try again. Details: {engineError}
+                  </div>
+                )}
+                {inspectedStep && !inspectedStep.enabled ? (
+                  <p className="flex-1 flex items-center justify-center text-sm text-[#9ca3af]">
+                    This step is turned off, so it changes nothing.
+                  </p>
+                ) : inspectedStep ? (
                   <DiffView original={diffOriginal} modified={diffModified} knownTokenIds={canonicalMapById} />
                 ) : (
-                  <div className="flex-1 px-6 pb-6 pt-12 font-mono text-sm overflow-auto text-[#e5e7eb] relative z-0">
+                  <div data-testid="output" className="flex-1 px-6 pb-6 pt-12 font-mono text-sm overflow-auto whitespace-pre-wrap break-words text-[#e5e7eb] relative z-0">
                     {!input ? (
                       <div className="h-full flex items-center justify-center text-gray-600">
                         <div className="text-center">
@@ -721,6 +774,7 @@ function App() {
                   <input
                     type="file"
                     accept=".json"
+                    aria-label="Load recipe"
                     onChange={handleLoadRecipe}
                     className="hidden"
                   />
@@ -758,6 +812,7 @@ function App() {
                           isSelected={selectedStepId === step.id}
                           onSelect={() => setSelectedStepId(selectedStepId === step.id ? null : step.id)}
                           matchCount={matchCount}
+                          issue={issueByStep.get(step.id)}
                           onConfigChange={handleStepConfigChange}
                           onLabelChange={handleLabelChange}
                           onToggle={(id) => setSteps(prev => prev.map(s => s.id === id ? { ...s, enabled: !s.enabled } : s))}

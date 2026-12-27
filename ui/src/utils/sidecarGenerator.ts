@@ -1,3 +1,5 @@
+import type { CanonicalEntry, CanonicalMap } from '../types/pipeline';
+
 function escapeHtml(str: string): string {
     return String(str)
         .replace(/&/g, '&amp;')
@@ -7,16 +9,23 @@ function escapeHtml(str: string): string {
         .replace(/'/g, '&#39;');
 }
 
+/** How a value appears in the output, and where, so that masked values can be traced back too. */
+const describeOutput = ({ id, replacements, output_lines: lines }: CanonicalEntry): string => {
+    const shown = replacements
+        .filter((text) => text !== `<${id}>`)
+        .map((text) => `<div class="shown">${escapeHtml(text)}</div>`)
+        .join('');
+    const where = lines.length > 0 ? `Line ${lines.join(', ')}` : '';
+    return `${shown}<div class="lines">${where}</div>`;
+};
+
 export const generateMappingSidecar = (
-    canonicalMap: unknown,
+    canonicalMap: CanonicalMap,
     fileName: string
 ) => {
     const timestamp = new Date().toISOString();
-    type Entry = { id: string; type: string; method?: string; context_before?: string; context_after?: string; original: string; occurrences: number };
-    const map = canonicalMap as { canonical?: Record<string, Entry>; meta?: { engine_version?: string } };
-    const canonical = map.canonical ?? {};
-    const engineVersion = map.meta?.engine_version ?? 'unknown';
-    const entries = Object.values(canonical);
+    const engineVersion = canonicalMap.meta.engine_version ?? 'unknown';
+    const entries = Object.values(canonicalMap.canonical);
     const totalRedactions = entries.reduce((acc, v) => acc + (v.occurrences || 0), 0);
 
     const rows = entries.map((value) => `
@@ -24,6 +33,7 @@ export const generateMappingSidecar = (
             <td class="token">${escapeHtml(value.id)}</td>
             <td><span class="type-tag">${escapeHtml(value.type)}</span></td>
             <td><span class="method-tag">${escapeHtml(value.method || 'regex')}</span></td>
+            <td class="output-cell">${describeOutput(value)}</td>
             <td class="context-cell">
                 <div class="context-container">
                     <span class="context-text">${escapeHtml(value.context_before || '')}</span>
@@ -40,7 +50,7 @@ export const generateMappingSidecar = (
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none';">
     <title>ScrubChef Mapping - ${escapeHtml(fileName)}</title>
     <style>
         :root {
@@ -65,6 +75,9 @@ export const generateMappingSidecar = (
         .token { font-family: monospace; color: var(--accent); font-weight: bold; }
         .type-tag { background: rgba(56,189,248,0.1); color: var(--accent); padding: 0.25rem 0.5rem; border-radius: 4px; font-size: 0.75rem; font-weight: bold; }
         .method-tag { background: rgba(16,185,129,0.1); color: var(--success); padding: 0.25rem 0.5rem; border-radius: 4px; font-size: 0.75rem; font-weight: bold; }
+        .output-cell { max-width: 250px; word-break: break-all; }
+        .shown { font-family: monospace; white-space: pre-wrap; }
+        .lines { color: var(--text-secondary); font-size: 0.75rem; }
         .context-cell { max-width: 400px; }
         .context-container { font-family: monospace; background: rgba(0,0,0,0.2); padding: 0.5rem; border-radius: 4px; white-space: pre-wrap; word-break: break-all; line-height: 1.4; }
         .context-text { color: var(--text-secondary); opacity: 0.6; }
@@ -90,7 +103,7 @@ export const generateMappingSidecar = (
         <input type="text" class="search-box" placeholder="Search for tokens (e.g. EMAIL_1) or original values..." oninput="filterTable(this.value)">
         <table class="mapping-table">
             <thead>
-                <tr><th>Token ID</th><th>Type</th><th>Method</th><th>Context</th><th>Original Value (Hover/Click)</th><th>Count</th></tr>
+                <tr><th>Token ID</th><th>Type</th><th>Method</th><th>In the Output</th><th>Context</th><th>Original Value (Hover/Click)</th><th>Count</th></tr>
             </thead>
             <tbody id="table-body">${rows}</tbody>
         </table>
