@@ -20,9 +20,12 @@ jobs:
     concurrency:
       group: release-please
       cancel-in-progress: false
+    # The release is tracked from the repository root, not from ui/, because the shipped HTML
+    # contains the engine too: tracking ui/ alone meant engine-only fixes never released.
+    # Root releases have unprefixed outputs (a `ui` package would need `ui--` here).
     outputs:
-      release_created: ${{ steps.release.outputs.ui--release_created }}
-      tag_name: ${{ steps.release.outputs.ui--tag_name }}
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
       - uses: googleapis/release-please-action@v5
         id: release
